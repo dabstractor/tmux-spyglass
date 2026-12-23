@@ -17,7 +17,7 @@ key=$(tmux show-options -gqv @spyglass-key)
 # Never take a key that does something else, unless told to.
 bound=$(tmux list-keys -T prefix "$key" 2>/dev/null)
 case $bound in
-    ''|*spyglass*/scripts/open.sh*) ;;
+    ''|*spyglass*/scripts/open.sh*|*"$script"*) ;;
     *)
         if [ "$(tmux show-options -gqv @spyglass-force-key)" != on ]; then
             say "prefix $key is already bound, so it was left alone; set @spyglass-key to another key, or to none"

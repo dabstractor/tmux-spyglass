@@ -22,7 +22,7 @@ class Lab:
         self.home = self.dir / 'home'
         self.home.mkdir()
         self.run = self.dir / 'tmp'
-        self.run.mkdir()
+        self.run.mkdir(mode=0o700)
         self.inner = str(self.dir / 'inner')
         self.outer = str(self.dir / 'outer')
         self.env = dict(PATH=os.environ['PATH'], HOME=str(self.home), TERM='xterm-256color',

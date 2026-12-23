@@ -759,7 +759,7 @@ def landing(pk, pid):
         return {}        # not on display: a full-screen application covers it
     with open(f'{cap}/{pid}.n', 'rb') as f:
         line = next(l for n, l in enumerate(f) if n == row).rstrip(b'\n')
-    return dict(row=row, column=len(line[:start].decode(errors='replace')),
+    return dict(row=row, before=line[:start].decode(errors='replace'),
                 text=line[start:end].decode(errors='replace'))
 
 
@@ -1110,34 +1110,45 @@ def act(tm, client, decision, notice):
     if not tm.ok('switch-client', '-c', client, '-Z', '-t', target):
         return notice('that pane is gone')
     if 'row' in decision:
-        land(tm, target.rsplit('.', 1)[1], decision['row'], decision['column'], decision['text'])
+        land(tm, target.rsplit('.', 1)[1], decision['row'], decision['before'], decision['text'])
 
 
-def land(tm, pid, row, column, text):
+def land(tm, pid, row, before, text):
     """Open copy mode with the match under the cursor; n and N then find the same text again."""
     def send(*args):
         return ['send-keys', '-t', pid, '-X', *args]
 
     def go():
-        # Copy mode trims blank lines at the bottom, so ask it how long its history is.
-        history = int(tm('display-message', '-p', '-t', pid, '#{scroll_position}') or 0)
         height = int(tm('display-message', '-p', '-t', pid, '#{pane_height}'))
         top = min(history, max(0, row - height // 2))
         moves = [send('goto-line', str(history - top)), send('top-line')]
         if row > top:
             moves.append(send('-N', str(row - top), 'cursor-down'))
-        if column:
-            moves.append(send('-N', str(column), 'cursor-right'))
+        if before:
+            moves.append(send('-N', str(len(before)), 'cursor-right'))
         tm(*[word for move in moves for word in (*move, ';')][:-1])
+
+    def on_match():
+        # vi keys leave the cursor on the first character of a match, emacs keys after the last.
+        x, y, top = tm('display-message', '-p', '-t', pid,
+                       '#{copy_cursor_x} #{copy_cursor_y} #{scroll_position}').split()
+        start = sum(cells(c) for c in before)
+        ends = {start, start + sum(cells(c) for c in text)}
+        return int(x) in ends and history - int(top) + int(y) == row
 
     try:
         tm('copy-mode', '-q', '-t', pid)
         tm('copy-mode', '-t', pid)
-        if text.strip():
-            # Highlights every occurrence and arms n / N. It moves, so go to the match afterwards.
-            tm(*send('history-top'), ';', *send('search-forward-text', '--', text))
         tm(*send('history-top'))
+        # Copy mode trims blank lines at the bottom, so ask it how long its history is.
+        history = int(tm('display-message', '-p', '-t', pid, '#{scroll_position}') or 0)
         go()
+        if text.strip() and '\t' not in before + text:
+            # Step back one cell and search forward: tmux highlights every hit and n / N go on from here.
+            tm(*send('cursor-left'), ';', *send('search-forward-text', '--', text))
+            if not on_match():
+                tm(*send('history-top'))
+                go()
     except (TmuxError, ValueError):
         pass                 # jumped already; the exact spot is a bonus
 
