@@ -806,6 +806,26 @@ class ClosingWithScript(Case):
         self.assertEqual(self.tm('display', '-p', '-t', 'web:', '#{window_name}'), 'serve')
 
 
+    def test_a_refusal_leaves_both_clients_where_they_were(self):
+        # The other client looks at another window of the session than the one with the pane.
+        self.lab.raw(self.lab.outer, '-N', 'new-window', '-d', '-t', 'term', f"exec tmux -N -S '{self.lab.inner}' attach -t api")
+        self.lab.until(lambda: len(self.tm('list-clients').splitlines()) == 2, 'second client')
+        where = lambda: sorted(self.tm('list-clients', '-F', '#{client_name} #{session_name} #{pane_id}').splitlines())
+        before, panes = where(), self.visible()
+        self.keys('C-b', 'g')
+        self.see('jump/new')
+        self.type('edit')
+        self.wait_row('edit')
+        self.lab.raw(self.lab.outer, '-N', 'send-keys', '-t', 'term:1', 'x')      # tmux's idea of the current client
+        time.sleep(.2)
+        self.keys('M-BSpace')
+        self.see('not closed: ')
+        self.keys('Escape')
+        self.closed()
+        self.assertEqual(where(), before)
+        self.assertEqual(self.visible(), panes)
+
+
 @unittest.skipUnless(PLUGIN, 'SPYGLASS_TEST_PLUGIN is not set')
 class ClosingWithPlugin(Case):
     def setup_panes(self):
