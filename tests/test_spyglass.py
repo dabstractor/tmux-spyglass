@@ -133,6 +133,11 @@ class Case(unittest.TestCase):
         path.chmod(0o755)
         self.tm('set-environment', '-g', 'PATH', f"{path.parent}:{os.environ['PATH']}")
 
+    def slow_tmux(self, pattern, seconds, first=''):
+        """Make the picker's tmux commands that match a shell pattern take longer."""
+        real = subprocess.run(['sh', '-c', 'command -v tmux'], capture_output=True, text=True).stdout.strip()
+        self.shim('tmux', f'case "$*" in {pattern}) {first}sleep {seconds} ;; esac\nexec {real} "$@"\n')
+
     def closed(self):
         self.lab.gone(' spyglass ')
 
@@ -385,12 +390,12 @@ class Creating(Case):
         self.see("session 'foo;' already exists")
 
     def test_a_resize_while_the_session_is_made(self):
-        self.shim('zoxide', 'touch "$HOME/asked"; sleep 1; exit 1\n')
+        self.slow_tmux('*new-session*', 1, 'touch "$HOME/asked"; ')
         self.open()
         self.type('fresh')
         self.see('no match')
         self.keys('Enter')
-        self.lab.until((self.lab.home / 'asked').exists, 'zoxide runs')
+        self.lab.until((self.lab.home / 'asked').exists, 'the session is being made')
         for pid in self.picker():
             os.kill(pid, signal.SIGWINCH)
         self.closed()
@@ -874,16 +879,15 @@ class Searching(Case):
         self.assertFalse(log.exists())
 
     def test_enter_while_the_search_runs(self):
-        for n in range(30):
-            self.tm('new-window', '-d', '-t', 'web:', '-n', f'w{n}', f'seq 1 3000; echo uniq{n}x; exec cat')
-        self.lab.until(lambda: 'uniq29x' in self.tm('capture-pane', '-p', '-t', 'web:w29'), 'panes filled')
-        for n in range(8):
-            self.search(f'uniq{n}x')
-            time.sleep(.1 + .01 * n)
+        """Enter and the list both want the text of the panes, and must not take it from each other."""
+        self.slow_tmux('*capture-pane*-J*', .4)
+        for delay in (0, .05, .1, .2, .3):
+            self.search('green needle')
+            time.sleep(delay)
             self.keys('Enter')
             self.closed()
-            self.assertEqual(self.tm('display', '-p', '-c', self.lab.client, '#{window_name}'), f'w{n}')
-            self.tm('copy-mode', '-q', '-t', self.lab.focus()[1])
+            self.assertEqual(self.lab.focus()[0], 'web', f'after {delay} s')
+            self.tm('copy-mode', '-q', '-t', 'web:')
             self.tm('switch-client', '-c', self.lab.client, '-t', 'main')
 
     def test_a_capture_cut_short_does_not_end_searching(self):
