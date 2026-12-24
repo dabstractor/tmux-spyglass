@@ -16,6 +16,8 @@ The query never enters a command string: it travels in fzf's FZF_QUERY
 environment variable and reaches rg as one argument after -e.
 """
 import bisect
+import contextlib
+import fcntl
 import itertools
 import json
 import os
@@ -23,8 +25,10 @@ import re
 import shlex
 import shutil
 import signal
+import stat
 import subprocess
 import sys
+import tempfile
 import time
 import unicodedata
 
@@ -33,6 +37,8 @@ HOME = os.path.expanduser('~')
 PENDING = '#{&&:#{==:#{@tmux_close_pending},},#{==:#{@soft-close-pending},}}'
 CAPTURE_AGE = 15         # seconds before pane text is captured again
 MAX_PREVIEW_HITS = 5000  # matches of one pane or file that can be stepped through
+NOTICE_TIME = 8          # seconds a notice stays in the header
+PREFIX = 'tmux-spyglass.'
 
 OPTIONS = {
     'preview-window': 'right,60%,border-left,<50(down,60%,border-top)',
@@ -89,6 +95,11 @@ class Tmux:
             return False
 
 
+def literal(text):
+    """An argument for tmux to take as it is: a ; at the end would start another command."""
+    return text[:-1] + '\\;' if text.endswith(';') else text
+
+
 def clean(text):
     return ''.join(c if c.isprintable() else ' ' for c in text)
 
@@ -106,7 +117,7 @@ class Picker:
         self.query = os.environ.get('FZF_QUERY', '')
         self.gen = str(os.getpid())
         self.rows = []
-        self.closing = []    # the panes listed when a close began
+        self.on = ''         # generation of the list being put on display
         self.facts = ''      # shown in the header: roots, limits
 
     def path(self, name):
@@ -125,6 +136,16 @@ class Picker:
         with open(tmp, 'w', encoding='utf-8', errors='surrogateescape') as f:
             json.dump(value, f)
         os.replace(tmp, self.path(name))
+
+    def drop(self, name):
+        try:
+            os.unlink(self.path(name))
+        except OSError:
+            pass
+
+    def say(self, text):
+        """Put a notice in the header. It outlasts a list that arrives meanwhile, and goes away by itself."""
+        self.write('notice', dict(text=text, until=time.monotonic() + NOTICE_TIME))
 
     # ---- panes ----
     def panes(self):
@@ -188,12 +209,16 @@ class Picker:
         else:
             best = self.filter_panes(panes)
         targets = [i for i, (key, _) in enumerate(self.rows) if key.split(':')[1] in 'pf']
-        want = self.read('want') or []
+        want = self.read('want') or {}
+        near = want.get('rows', [])
         keys = {self.rows[i][0].split(':', 2)[2]: i for i in targets}
         if best is None and not self.query:
-            want = want + [o for o in self.order if o.endswith('.' + self.conf['pane'])]
-        at = next((keys[w] for w in [*want, best] if w in keys), targets[0] if targets else 0)
-        self.write(f'gen.{self.gen}', dict(query=self.query, state=self.state, files=self.files))
+            near = near + [o for o in self.order if o.endswith('.' + self.conf['pane'])]
+        at = next((keys[w] for w in [*near, best] if w in keys), targets[0] if targets else 0)
+        if not self.rows:
+            self.info('no pane to show')
+        self.write(f'gen.{self.gen}', dict(query=self.query, state=self.state, files=self.files, order=self.order))
+        self.write(f'load.{self.gen}', dict(at=at, facts=self.facts, want=want))
         return at
 
     def filter_panes(self, panes):
@@ -247,12 +272,13 @@ class Picker:
                 data = os.read(p.stdout.fileno(), 65536)
                 if not data:
                     break
-                *lines, tail = (tail + data).split(b'\n')
-                # "<path>\0<count>": a newline in a path only garbles that one entry.
-                for line in lines:
-                    path, sep, count = line.partition(b'\0')
-                    if sep and count.isdigit():
-                        found.append((os.fsdecode(path), int(count)))
+                tail += data
+                at = 0
+                # "<path>\0<count>\n", and the path may hold newlines of its own.
+                for m in re.finditer(rb'([^\0]+)\0(\d+)\n', tail):
+                    found.append((os.fsdecode(m[1]), int(m[2])))
+                    at = m.end()
+                tail = tail[at:]
                 if limit and len(found) >= limit:
                     del found[limit:]
                     stopped = f'first {limit} files only'
@@ -267,6 +293,19 @@ class Picker:
             return [], regex_error(message), ''
         return found, '', stopped
 
+    @contextlib.contextmanager
+    def captured(self, panes=None):
+        """The directory with the text of the panes, which stays until the caller is done.
+
+        Enter and the list may want it at the same time: one captures, the other waits
+        and uses that. With no panes given, whatever was captured last."""
+        with open(self.path('capturing'), 'w') as lock:
+            if panes is not None:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                self.capture(panes)
+            fcntl.flock(lock, fcntl.LOCK_SH)
+            yield os.path.realpath(self.path('cap'))
+
     def capture(self, panes):
         """Text of every pane: <pane>.n history and screen, <pane>.a the screen behind a full-screen app.
 
@@ -276,13 +315,13 @@ class Picker:
         try:
             if time.time() - os.stat(link).st_mtime < CAPTURE_AGE and have <= {
                     n[:-2] for n in os.listdir(link)}:
-                return link
+                return
         except OSError:
             pass
         old = os.path.realpath(link)
         for name in os.listdir(self.dir):        # left by captures that a keystroke cut short
             if name.startswith('cap.') and self.path(name) != old:
-                shutil.rmtree(self.path(name), ignore_errors=True)
+                remove(self.path(name))
         new = self.path(f'cap.{self.gen}')
         os.mkdir(new)
         jobs = []
@@ -316,13 +355,12 @@ class Picker:
         os.symlink(os.path.basename(new), link + '.new')
         os.replace(link + '.new', link)
         if old != link:
-            shutil.rmtree(old, ignore_errors=True)
-        return link
+            remove(old)
 
     def search_panes(self, panes):
-        cap = os.path.realpath(self.capture(panes))
-        found, error, stopped = self.counts(
-            [*self.rg('-a', '--count-matches', '--null', '-H', '--no-ignore', '--hidden'), cap], 0)
+        with self.captured(panes) as cap:
+            found, error, stopped = self.counts(
+                [*self.rg('-a', '--count-matches', '--null', '-H', '--no-ignore', '--hidden'), cap], 0)
         self.facts = stopped
         if error:
             return self.info(error, error=True)
@@ -366,8 +404,10 @@ class Picker:
         under = {}
         for path, count in sorted(found):
             d = os.path.dirname(path)
-            while d not in owner:
+            while d not in owner and d != os.path.dirname(d):
                 d = os.path.dirname(d)
+            if d not in owner:
+                continue
             under.setdefault(owner[d]['pid'], []).append((path, d, count))
         # A pane id can appear in several grouped sessions: the owner decides.
         owners = {(p['sid'], p['pid']) for p in owner.values()}
@@ -380,7 +420,9 @@ class Picker:
             self.info(stopped or 'no file contains it')
 
     # ---- header ----
-    def header(self, notice=''):
+    def header(self):
+        notice = self.read('notice') or {}
+        notice = notice['text'] if time.monotonic() < notice.get('until', 0) else ''
         k, s = self.conf['keys'], self.state
         first = {name: pretty(keys[0]) if keys else '' for name, keys in k.items()}
 
@@ -404,7 +446,7 @@ class Picker:
                 lines.append([f'{NOTE}{self.facts}{RESET}'])
             lines.append([hint('/'.join(filter(None, (first['next'], first['prev']))), 'match'),
                           hint('enter', 'jump'), hint(first['search'], 'back'), hint(first['close'], 'close')])
-        width = max(20, number(os.environ.get('FZF_COLUMNS'), 100) - 3
+        width = max(20, number(os.environ.get('FZF_COLUMNS'), 100) - 4
                     - (number(os.environ.get('FZF_PREVIEW_COLUMNS'), 0) + 2
                        if number(os.environ.get('FZF_PREVIEW_LEFT'), 0) > 3 else 0))
         out = [f'{NOTE}{clean(notice)[:width]}{RESET}'] if notice else []
@@ -421,10 +463,13 @@ class Picker:
         return '\n'.join(out)
 
     def dress(self, notice=''):
-        """fzf actions that make the prompt and header show the state."""
+        """fzf actions that make the prompt and header show the state, and a notice if there is one."""
+        if notice:
+            self.say(notice)
         name = 'panes' if self.state['mode'] == 'panes' else (
             'files' if self.state['scope'] == 'files' else 'search')
-        header = self.header(notice).replace('^', ' ')
+        # Its last cell names the list on display, for the relay to see when fzf has drawn it.
+        header = self.header().replace('^', ' ') + mark(self.on or (self.read('shown') or {}).get('gen', 0))
         return f'change-prompt({name} > )+change-header^{header}^'
 
     # ---- matches of one pane or file ----
@@ -437,7 +482,10 @@ class Picker:
         signal.alarm(max(1, int(self.conf['timeout'])))
         for line in p.stdout:
             if line.startswith(b'{"type":"match"'):
-                data = json.loads(line)['data']
+                try:
+                    data = json.loads(line)['data']
+                except ValueError:
+                    break                    # cut short by the time limit
                 hits += [(data['line_number'] - 1, m['start'], m['end']) for m in data['submatches']]
                 if len(hits) >= MAX_PREVIEW_HITS:
                     p.kill()
@@ -446,7 +494,7 @@ class Picker:
         signal.signal(signal.SIGALRM, killer)
         p.stdout.close()
         p.wait()
-        return hits
+        return hits[:MAX_PREVIEW_HITS]
 
     def pane_hits(self, pid):
         """[(suffix, joined line, start, end)] over the pane's captures."""
@@ -462,6 +510,22 @@ class Picker:
     def match_id(self, what):
         s = self.state
         return [what, self.query, s['case'], s['regex'], s['word']]
+
+
+def mark(gen):
+    """A blank whose colour, which nobody can see, is the number of a generation."""
+    return '\x1b[38;2;%d;%d;%dm %s' % (int(gen) >> 16 & 255, int(gen) >> 8 & 255, int(gen) & 255, RESET)
+
+
+def remove(path):
+    """Delete a file, a symlink or a directory; never what a symlink points to."""
+    try:
+        if stat.S_ISDIR(os.lstat(path).st_mode):
+            shutil.rmtree(path, ignore_errors=True)
+        else:
+            os.unlink(path)
+    except OSError:
+        pass
 
 
 def number(text, default):
@@ -530,7 +594,10 @@ def paint(line, spans, left, width, style='', acs=False):
         limits[start] = code
     pos = 0
     while pos < len(line):
-        m = ESCAPE.match(line, pos)
+        # Past the right edge only the colours matter, for the next line.
+        m = ESCAPE.match(line, pos) if column <= left + width else ESCAPE.search(line, pos)
+        if not m and column > left + width:
+            break
         if m:
             pos = m.end()
             if m[0] in '\x0e\x0f':
@@ -550,8 +617,8 @@ def paint(line, spans, left, width, style='', acs=False):
         index += 1
         size = 8 - column % 8 if char == '\t' else cells(char)
         if column >= left and column + size <= left + width:
-            out.append(' ' * size if char == '\t' else ACS.get(char, char) if acs else
-                       char if char.isprintable() else '·')
+            char = ACS.get(char, char) if acs else char
+            out.append(' ' * size if char == '\t' else char if char.isprintable() else '·')
         column += size
     out.append(RESET)
     return ''.join(out), style, acs
@@ -568,6 +635,8 @@ def show(lines, first, marks, now, title, coloured=None):
     marks = [(n, row - first, s, e) for n, row, s, e in marks if first <= row < first + len(lines)]
 
     def column(row, index):
+        if lines[row].isascii() and '\t' not in lines[row]:
+            return min(index, len(lines[row]))
         return sum(8 if c == '\t' else cells(c) for c in lines[row][:index])
 
     mine = [m[1:] for m in marks if m[0] == now]
@@ -699,7 +768,10 @@ def cb_preview(pk, key):
         return
     pid = arg.rsplit('.', 1)[1]
     if pk.state['mode'] == 'search' and pk.query:
-        return preview_pane_hits(pk, pid)
+        try:
+            return preview_pane_hits(pk, pid)
+        except OSError:
+            return print('its text changed; search again')
     try:
         lines = pk.tm('capture-pane', '-p', '-e', '-t', pid).split('\n')
     except TmuxError:
@@ -770,10 +842,18 @@ def preview_file(pk, path):
             if n >= first + height:
                 break
             if n >= first:
-                lines.append(line.rstrip(b'\r\n').decode(errors='surrogateescape'))
+                lines.append(line.rstrip(b'\r\n'))
+    if len(lines) <= row - first:
+        return print('the file changed; search again')
+    # A line can be megabytes long: keep the part around the match, the same part of every line.
+    cut = max(0, hits[now][1] - 4096)
+    while cut and lines[row - first][cut:cut + 1] and lines[row - first][cut] & 0xc0 == 0x80:
+        cut -= 1
+    end = cut + 16384
+    lines = [line[cut:end].decode(errors='surrogateescape') for line in lines]
     more = '+' if len(hits) >= MAX_PREVIEW_HITS else ''
-    marks = [(n, line, *spread(lines, range(len(lines) + 1), line - first, [span])[0][0][1:])
-             for n, (line, *span) in enumerate(hits) if first <= line < first + len(lines)]
+    marks = [(n, line, *spread(lines, range(len(lines) + 1), line - first, [(s - cut, min(e, end) - cut)])[0][0][1:])
+             for n, (line, s, e) in enumerate(hits) if first <= line < first + len(lines) and cut <= s < end]
     show(lines, first, marks, now,
          f'{NOTE}match {now + 1}/{len(hits)}{more}{RESET}  {DIM}{clean(short(path))}:{row + 1}{RESET}')
 
@@ -789,6 +869,7 @@ def callback(name, *args):
 
 
 RELOAD = 'reload-sync(exec ' + callback('list') + ')'
+CHANGING = 'not closed: the list was changing, press again'
 
 
 def cb_list(pk):
@@ -796,26 +877,26 @@ def cb_list(pk):
         # Debounce. A newer keystroke makes fzf kill this process group, rg included.
         time.sleep(pk.conf['debounce'] / 1000)
     try:
-        at = pk.build()
+        pk.build()
     except (TmuxError, subprocess.TimeoutExpired) as exc:
-        pk.rows, at = [], 0
+        pk.rows = []
         pk.info(str(exc), error=True)
         pk.write(f'gen.{pk.gen}', dict(query=pk.query, state=pk.state, files=[]))
-    notice = pk.read('notice') or ''
-    with open(pk.path(f'load.{pk.gen}'), 'w', encoding='utf-8') as f:
-        f.write(f'pos({at + 1})+' + pk.dress(notice))
-    os.replace(pk.path(f'load.{pk.gen}'), pk.path('load'))
+        pk.write(f'load.{pk.gen}', dict(at=0, facts='', want={}))
     sys.stdout.write(''.join(f'{text}\t{key}\n' for key, text in pk.rows))
 
 
-def cb_load(pk):
-    for name in ('notice', 'want'):
-        try:
-            os.unlink(pk.path(name))
-        except OSError:
-            pass
-    with open(pk.path('load'), encoding='utf-8') as f:
-        sys.stdout.write(f.read())
+def cb_load(pk, key):
+    """A list has arrived; key is one of its rows. Until this is done its cursor is not in place."""
+    gen = key.split(':')[0]
+    load = pk.read(f'load.{gen}')
+    if not load:
+        return
+    if load['want'] and load['want'] == pk.read('want'):
+        pk.drop('want')
+    pk.facts, pk.on = load['facts'], gen
+    sys.stdout.write(f"pos({load['at'] + 1})+" + pk.dress())
+    pk.write('shown', dict(gen=gen, facts=pk.facts, since=time.monotonic()))
 
 
 def cb_toggle(pk, what):
@@ -849,10 +930,17 @@ def cb_step(pk, by, key):
     sys.stdout.write('refresh-preview')
 
 
+def current(pk, key):
+    """Whether a row belongs to the query and toggles as they are now, in a list that is in place."""
+    gen = pk.read('gen.' + key.split(':')[0]) or {}
+    return (gen.get('query') == pk.query and gen.get('state') == pk.state
+            and (pk.read('shown') or {}).get('gen') == key.split(':')[0])
+
+
 def cb_enter(pk, key):
     gen = pk.read('gen.' + key.split(':')[0]) or {}
     searching = pk.state['mode'] == 'search'
-    if gen.get('query') != pk.query or gen.get('state') != pk.state:
+    if not current(pk, key):
         # Typed faster than the list: decide for the query as it stands now.
         if searching and pk.state['scope'] == 'files':
             return sys.stdout.write(pk.dress('still searching: press Enter again'))
@@ -861,7 +949,10 @@ def cb_enter(pk, key):
     if kind == 'p':
         decision = dict(do='jump', target=arg)
         if searching and pk.query:
-            decision.update(landing(pk, arg.rsplit('.', 1)[1]))
+            try:
+                decision.update(landing(pk, arg.rsplit('.', 1)[1]))
+            except OSError:
+                pass         # jump all the same
     elif kind == 'f':
         decision = dict(do='jump', target=gen['files'][int(arg)][1])
     elif kind == 'i' and not searching and pk.query:
@@ -873,6 +964,11 @@ def cb_enter(pk, key):
 
 
 def landing(pk, pid):
+    with pk.captured():
+        return place(pk, pid)
+
+
+def place(pk, pid):
     cap, hits = pk.pane_hits(pid)
     if not hits:
         return {}
@@ -893,35 +989,65 @@ def cb_create(pk):
 
 
 def cb_header(pk):
+    pk.facts = (pk.read('shown') or {}).get('facts', '')
     sys.stdout.write(pk.dress())
 
 
 def cb_close(pk, key):
+    # The relay holds back further presses of the key until "press" is gone.
+    pressed = pk.read('press')
+    try:
+        sys.stdout.write(close_row(pk, key, pressed))
+    finally:
+        pk.drop('extra')
+        pk.drop('press')
+
+
+def close_row(pk, key, pressed):
+    """Close the highlighted pane, provided it was on display as such when the key was pressed.
+
+    "seen" is when the relay saw the list drawn. Should fzf ever not draw the
+    mark for that, half a second after it was told to will do."""
     kind, target = split_key(key)
+    shown = pk.read('shown') or {}
+    pk.facts = shown.get('facts', '')
+    seen = pk.read('seen') or {}
+    if not current(pk, key) or pressed and pressed < (
+            seen['at'] if seen.get('gen') == shown['gen'] else shown['since'] + .5):
+        return pk.dress(CHANGING)
     if kind != 'p':
-        return sys.stdout.write(pk.dress('nothing closed: highlight a pane, not a file or a heading'))
+        return pk.dress('nothing closed: highlight a pane, not a file or a heading')
     try:
         notice = close(pk, target)
     except (TmuxError, OSError, subprocess.TimeoutExpired) as exc:
         notice = f'close failed: {exc}'
+    if notice == CLOSED:
+        pk.write('closed', target)
+        if os.path.exists(pk.path('extra')):
+            notice = 'closed one pane only: undo works for a short time'
+    elif notice == GONE and pk.read('closed') == target:
+        notice = ''          # by the press before this one, which has said so
     if notice:
-        pk.write('notice', notice)
+        pk.say(notice)
     # Stay near: the panes after the closed one, then those before it.
     order = [f"{p['sid']}:{p['wid']}.{p['pid']}" for p in pk.panes()]
-    before = pk.closing
+    before = (pk.read('gen.' + key.split(':')[0]) or {}).get('order', [])
     at = before.index(target) if target in before else 0
-    near = [t for t in ([target] if target in order else []) + before[at + 1:] + before[:at][::-1]]
-    pk.write('want', near)
-    sys.stdout.write(RELOAD)
+    # The time tells it from the same wish of an earlier press, which an earlier list may be about to fulfil.
+    pk.write('want', dict(at=time.monotonic(), rows=(
+        [target] if target in order else []) + before[at + 1:] + before[:at][::-1]))
+    return RELOAD
+
+
+CLOSED, GONE = 'closed: your undo key works for a short time', 'not closed: that pane is already gone'
 
 
 def close(pk, target):
     """Soft-close one pane. Returns what to tell the user; never kills anything itself."""
     tm, client = pk.tm, pk.client
     panes = pk.panes()
-    pk.closing = [f"{p['sid']}:{p['wid']}.{p['pid']}" for p in panes]
-    if target not in pk.closing:
-        return 'already closed'
+    if target not in [f"{p['sid']}:{p['wid']}.{p['pid']}" for p in panes]:
+        return GONE
     sid, wid, pid = re.match(r'(\$\d+):(@\d+)\.(%\d+)$', target).groups()
     custom = pk.conf['close-command']
     plugin = '' if custom else soft_close_binding(tm)
@@ -944,10 +1070,13 @@ def close(pk, target):
             command = fill(custom, dict(socket=pk.conf['socket'], client=client, pane=pid,
                                         window=wid, session=sid))
         else:
-            command = tm('display-message', '-p', '-c', client, '-t', target, plugin)
-        done = subprocess.run(['/bin/sh', '-c', command], stdin=subprocess.DEVNULL, env=child_env(),
-                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=15)
-        said = done.stdout.decode(errors='replace').strip()
+            command = tm('display-message', '-p', '-c', client, '-t', target, literal(plugin))
+        # Into a file, not a pipe: the command may leave something running that keeps its output open.
+        with open(pk.path('said'), 'w+b') as out:
+            subprocess.run(['/bin/sh', '-c', command], stdin=subprocess.DEVNULL, env=child_env(),
+                           stdout=out, stderr=subprocess.STDOUT, timeout=15)
+            out.seek(0)
+            said = out.read().decode(errors='replace').strip()
     finally:
         left = [p for p in pk.panes()]
         targets = {f"{p['sid']}:{p['wid']}.{p['pid']}" for p in left}
@@ -978,7 +1107,7 @@ def close(pk, target):
     if any(p['pid'] == pid for p in left):
         reason = said.splitlines()[-1] if said else next(iter(messages(tm, client)[started:][::-1]), '')
         return 'not closed: ' + (reason or 'the close command left the pane open')
-    return 'closed: your undo key brings it back'
+    return CLOSED
 
 
 def of_client(tm, client, fmt):
@@ -1109,7 +1238,8 @@ def fzf_argv(conf):
     sh_kind = 'case {2} in *:h:*|*:d:*) case $FZF_ACTION in *up*) echo up ;; *) echo down ;; esac ;; esac'
     binds = [
         'change:' + RELOAD,
-        f"load:transform({callback('load')})",
+        # The old cursor may lie past the end of a new list, where there is no row to name.
+        f"load:first+transform({callback('load', row)})",
         f"resize:transform({callback('header')})",
         f'focus:transform({sh_kind})',
         f"enter:transform({callback('enter', row)})",
@@ -1136,7 +1266,7 @@ def cb_back(pk):
 
 
 CSI_U = re.compile(rb'\x1b\[(?:27;(\d+);(\d+)~|(\d+)(?:;(\d+))?u)')
-CSI_PART = re.compile(rb'\x1b\[[\d;]*$')
+CSI_PART = re.compile(rb'\x1b(?:\[[\d;]*)?$')
 
 
 def legacy(m):
@@ -1157,14 +1287,112 @@ def legacy(m):
     return b'\x1b' + out if alt else out
 
 
-def run_fzf(argv, env, rows):
+KEY = re.compile(rb'\x1b\[[0-?]*[ -/]*[@-~]|\x1bO.|\x1b?.', re.S)
+REPLY = re.compile(rb'\x1b\[\??[\d;]*(?:R|\$y)')       # to what fzf asks the terminal when it starts
+CONTROLS = re.compile(rb'[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]')
+MARK = re.compile(rb'38;2;(\d+);(\d+);(\d+)m')
+BLANKS = b'\t\r\n'
+
+
+def key_bytes(name):
+    """What a program in a popup reads for a key fzf calls `name`, or None."""
+    mods, name = re.fullmatch(r'((?:(?:ctrl|alt|shift)-)*)(.+)', name).groups()
+    shift, alt, ctrl = 'shift-' in mods, 'alt-' in mods, 'ctrl-' in mods
+    mod = 1 + shift + 2 * alt + 4 * ctrl
+    letters = dict(up='A', down='B', right='C', left='D', home='H', end='F', f1='P', f2='Q', f3='R', f4='S')
+    numbers = {'insert': 2, 'delete': 3, 'del': 3, 'page-up': 5, 'pgup': 5, 'page-down': 6, 'pgdn': 6, 'f5': 15,
+               'f6': 17, 'f7': 18, 'f8': 19, 'f9': 20, 'f10': 21, 'f11': 23, 'f12': 24}
+    if name in letters:
+        return (f'\x1b[1;{mod}{letters[name]}' if mod > 1 else f'\x1bO{letters[name]}').encode()
+    if name in numbers:
+        return (f'\x1b[{numbers[name]};{mod}~' if mod > 1 else f'\x1b[{numbers[name]}~').encode()
+    if name == 'tab' and shift:
+        return b'\x1b[Z'
+    char = dict(space=' ', enter='\r', tab='\t', bspace='\x08' if ctrl else '\x7f').get(name, name)
+    if len(char) != 1:
+        return None
+    if ctrl and name != 'bspace':
+        char = '\x1f' if char == '/' else chr(ord(char) & 31)
+    return b'\x1b' * alt + char.encode()
+
+
+class Keys:
+    """Passes on what is typed, one read at a time, in a form that is safe for fzf.
+
+    Extended keys become the bytes they stand for. Pasted text loses its control
+    bytes, which fzf would take for keys. A key in `gated` passes only if gate()
+    says so. A read may end anywhere, so what could be the start of something is
+    kept in `held`."""
+    START, END = b'\x1b[200~', b'\x1b[201~'
+
+    def __init__(self, gated=(), gate=lambda: True):
+        self.gated, self.gate = gated, gate
+        self.held = self.gone = b''
+        self.pasting = self.any = self.blank = False
+
+    def feed(self, data, idle=0):
+        """idle: seconds since the read before this one."""
+        if self.pasting and idle > 1 and data in (b'\x1b', b'\x03'):
+            self.pasting = False             # the end of the paste got lost: let the user out
+            self.held = b''
+        data, self.held = self.held + data, b''
+        out = b''
+        if self.gone and (self.gone + data).startswith(self.START):
+            data = data[len(self.START) - len(self.gone):]
+            self.paste()
+        self.gone = b''
+        while data:
+            mark = self.END if self.pasting else self.START
+            body, found, data = data.partition(mark)
+            if self.pasting:
+                if not found:
+                    size = next(n for n in range(len(mark) - 1, -1, -1) if body.endswith(mark[:n]))
+                    body, self.held = body[:len(body) - size], body[len(body) - size:]
+                out += self.pasted(body) + found
+                self.pasting = not found
+            else:
+                if not found and (part := CSI_PART.search(body)):
+                    body, self.held = body[:part.start()], part[0]
+                out += self.typed(body) + found
+                if found:
+                    self.paste()
+        return out
+
+    def flush(self):
+        """Nothing followed what was held, so it was a key of its own."""
+        self.gone, self.held = self.held, b''
+        return self.typed(self.gone)
+
+    def paste(self):
+        self.pasting, self.any, self.blank = True, False, False
+
+    def typed(self, data):
+        data = CSI_U.sub(legacy, data)
+        if not self.gated:
+            return data
+        return b''.join(key for key in KEY.findall(data) if key not in self.gated or self.gate())
+
+    def pasted(self, data):
+        """Line ends and tabs become a space, but not at either end of the paste."""
+        data = CONTROLS.sub(b'', data)
+        text = data.strip(BLANKS)
+        if not text:
+            self.blank |= bool(data)
+            return b''
+        lead = b' ' if self.any and (self.blank or data[0] in BLANKS) else b''
+        self.any, self.blank = True, data[-1] in BLANKS
+        return lead + re.sub(rb'[\t\r\n]+', b' ', text)
+
+
+def run_fzf(argv, env, rows, pk, typed):
     """Run fzf on its own terminal and pass keys through, translating extended ones.
 
     tmux drops Ctrl+Backspace for a program that has not asked for extended
     keys, and fzf neither asks nor understands the answer. So ask here
     (modifyOtherKeys 1: only keys with no byte of their own change) and hand
-    fzf ^H, which it calls ctrl-bspace."""
-    import fcntl
+    fzf ^H, which it calls ctrl-bspace.
+
+    `typed` is what was typed before this began."""
     import pty
     import select
     import termios
@@ -1174,11 +1402,24 @@ def run_fzf(argv, env, rows):
         fcntl.ioctl(master, termios.TIOCSWINSZ, fcntl.ioctl(0, termios.TIOCGWINSZ, b'\0' * 8))
         os.kill(child, signal.SIGWINCH)
 
+    def gate():
+        """One close at a time: a press made before the last one was dealt with cannot mean what it would hit."""
+        before, now = pk.read('press'), time.monotonic()
+        if before and now - before < 20:
+            pk.write('extra', now)
+            return False
+        pk.write('press', now)
+        return True
+
+    closers = {key_bytes(key) for key in pk.conf['keys']['close']}
+    others = {key_bytes(key) for name, keys in pk.conf['keys'].items() if name != 'close' for key in keys}
+    keys = Keys(closers - others - {None}, gate)
     feed_out, feed_in = os.pipe()
     ready_out, ready_in = os.pipe()
     child, master = pty.fork()
     if child == 0:
         try:
+            tty.setraw(0)               # keys may arrive before fzf does this itself
             os.close(ready_in)
             os.read(ready_out, 1)       # until the terminal has its size
             os.close(ready_out)
@@ -1192,19 +1433,28 @@ def run_fzf(argv, env, rows):
     os.close(ready_out)
     fcntl.ioctl(master, termios.TIOCSWINSZ, fcntl.ioctl(0, termios.TIOCGWINSZ, b'\0' * 8))
     os.close(ready_in)
-    signal.signal(signal.SIGWINCH, resize)
+    winch = signal.signal(signal.SIGWINCH, resize)
     signal.signal(signal.SIGPIPE, signal.SIG_IGN)
-    before = termios.tcgetattr(0)
     tail = b''
     pending = rows.encode(errors='replace')
+    seen, noticed, until, read_at = '', None, 0, time.monotonic()
+    ready, early, begun = False, b'', read_at         # early: keys typed before fzf is ready to read them, then None
     try:
-        tty.setraw(0)
         os.write(1, b'\x1b[>4;1m')
         os.set_blocking(feed_in, False)
-        held = b''
+        data = keys.feed(typed)
         while True:
-            readable, writable, _ = select.select([0, master], [feed_in] if feed_in >= 0 else [], [],
-                                                  .03 if held else None)
+            if early is not None:
+                if ready or time.monotonic() - begun > 1:
+                    data, early = early + data, None
+                else:
+                    early += REPLY.sub(b'', data)
+                    data = b''.join(REPLY.findall(data))
+            while data:
+                data = data[os.write(master, data):]
+            waiting = keys.held and not keys.pasting
+            wait = .03 if waiting else .1 if early else max(0, until - time.monotonic()) if until else None
+            readable, writable, _ = select.select([0, master], [feed_in] if feed_in >= 0 else [], [], wait)
             if writable:
                 try:
                     pending = pending[os.write(feed_in, pending):]
@@ -1215,66 +1465,138 @@ def run_fzf(argv, env, rows):
                     feed_in = -1
             if master in readable:
                 try:
-                    data = os.read(master, 65536)
+                    shown = os.read(master, 65536)
                 except OSError:
-                    data = b''
-                if not data:
+                    shown = b''
+                if not shown:
                     break
-                tail = (tail + data)[-2000:]
-                while data:
-                    data = data[os.write(1, data):]
+                tail += shown
+                rest = shown
+                while rest:
+                    rest = rest[os.write(1, rest):]
+                ready = ready or b'\x1b[?2004h' in tail         # it turns this on last
+                for m in MARK.finditer(tail, max(0, len(tail) - len(shown) - 30)):
+                    gen = str(int(m[1]) << 16 | int(m[2]) << 8 | int(m[3]))
+                    # Coloured text in the preview may look like a mark.
+                    if gen != seen and gen == (pk.read('shown') or {}).get('gen'):
+                        seen = gen
+                        pk.write('seen', dict(gen=gen, at=time.monotonic()))
+                tail = tail[-2000:]
+                notice = pk.read('notice')
+                if notice and notice != noticed:
+                    noticed, until = notice, notice['until']
+            if until and time.monotonic() >= until:
+                until = 0
+                os.kill(child, signal.SIGWINCH)     # fzf redraws the header, now without the notice
             if 0 in readable:
                 data = os.read(0, 65536)
                 if not data:
                     break
-                data = CSI_U.sub(legacy, held + data)
-                part = CSI_PART.search(data)
-                held = part[0] if part else b''
-                data = data[:len(data) - len(held)]
-            elif held and not readable:
-                data, held = held, b''
-            else:
-                continue
-            while data:
-                data = data[os.write(master, data):]
+                now = time.monotonic()
+                data, read_at = keys.feed(data, now - read_at), now
+            elif waiting and not readable:
+                data = keys.flush()
     finally:
-        os.write(1, b'\x1b[>4;0m')
-        termios.tcsetattr(0, termios.TCSADRAIN, before)
+        signal.signal(signal.SIGWINCH, winch)
         os.close(master)
     code = os.waitstatus_to_exitcode(os.waitpid(child, 0)[1])
     return code, tail.decode(errors='replace')
 
 
+def private_directory():
+    """A new directory, mode 0700, for this run. It will hold pane text.
+
+    Its file "lock" stays locked for as long as this process lives, however it ends."""
+    directory = tempfile.mkdtemp(prefix=PREFIX)
+    lock = os.open(os.path.join(directory, 'new'), os.O_CREAT | os.O_RDWR, 0o600)
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    os.rename(os.path.join(directory, 'new'), os.path.join(directory, 'lock'))
+    return directory
+
+
+def discard(directory):
+    """Delete a private directory. A callback that is still ending may add files meanwhile."""
+    end = time.monotonic() + 3
+    while time.monotonic() < end:
+        try:
+            for name in os.listdir(directory):
+                if name != 'lock':
+                    remove(os.path.join(directory, name))
+            if os.listdir(directory) in ([], ['lock']):
+                remove(os.path.join(directory, 'lock'))      # last: without it nobody would finish this
+                os.rmdir(directory)
+                return
+        except FileNotFoundError:
+            return
+        except OSError:
+            pass
+        time.sleep(.02)
+
+
+def sweep():
+    """Delete what runs that were killed outright left behind: only directories of ours that nobody has locked."""
+    with os.scandir(tempfile.gettempdir()) as entries:
+        names = [e.path for e in entries if e.name.startswith(PREFIX)]
+    for path in names:
+        try:
+            info = os.lstat(path)
+            if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o700:
+                continue
+            lock = os.open(os.path.join(path, 'lock'), os.O_RDWR | os.O_NOFOLLOW)
+        except OSError:
+            continue
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            discard(path)
+        except OSError:
+            pass                 # a live run
+        finally:
+            os.close(lock)
+
+
 def run(socket, client, pane):
-    import tempfile
+    import termios
+    import tty
     tm = Tmux(socket)
 
     def notice(text):
-        tm.ok('display-message', '-c', client, 'spyglass: ' + clean(text).replace('#', '##'))
+        tm.ok('display-message', '-c', client, literal('spyglass: ' + clean(text).replace('#', '##')))
+
+    def deaf():
+        for sig in (signal.SIGHUP, signal.SIGTERM, signal.SIGINT):
+            signal.signal(sig, signal.SIG_IGN)
 
     def leave(*_):
+        deaf()                   # tmux sends more than one signal; the next must not cut the cleaning short
         raise SystemExit(1)
 
-    for sig in (signal.SIGHUP, signal.SIGTERM):
+    for sig in (signal.SIGHUP, signal.SIGTERM, signal.SIGINT):
         signal.signal(sig, leave)
-    directory = tempfile.mkdtemp(prefix='tmux-spyglass.')     # mode 0700: it will hold pane text
+    # At once and without dropping input, so that nothing typed while the popup opens is lost.
+    before = termios.tcgetattr(0)
+    tty.setraw(0, termios.TCSANOW)
+    early = int.from_bytes(fcntl.ioctl(0, termios.FIONREAD, b'\0' * 4), sys.byteorder)
+    typed = os.read(0, early).replace(b'\n', b'\r') if early else b''    # Enter, as the terminal read it until now
+    directory = None
     try:
+        directory = private_directory()
+        try:
+            sweep()
+        except OSError:
+            pass
         conf, problem = read_config(socket, client, pane)
-        for name, value in (('conf', conf), ('state', DEFAULT_STATE), ('notice', problem)):
+        for name, value in (('conf', conf), ('state', DEFAULT_STATE)):
             with open(os.path.join(directory, name), 'w', encoding='utf-8') as f:
                 json.dump(value, f)
         os.environ.pop('FZF_QUERY', None)
         pk = Picker(directory)
-        at = pk.build()
-        size = os.get_terminal_size(0)
-        os.environ['FZF_COLUMNS'] = str(size.columns)
+        if problem:
+            pk.say(problem)
+        pk.build()
         rows = ''.join(f'{text}\t{key}\n' for key, text in pk.rows)
-        with open(pk.path('load'), 'w', encoding='utf-8') as f:
-            f.write(f"pos({at + 1})+transform({callback('header')})" if not problem else
-                    f'pos({at + 1})+' + pk.dress(problem))
         env = fzf_env()
         env['SPYGLASS_DIR'] = directory
-        code, output = run_fzf(fzf_argv(conf), env, rows)
+        code, output = run_fzf(fzf_argv(conf), env, rows, pk, typed)
         if code == 2 or code == 127:
             text = ESCAPE.sub('', output).strip().splitlines()
             notice('fzf failed: ' + (text[-1] if text else 'a recent version is required'))
@@ -1287,7 +1609,17 @@ def run(socket, client, pane):
         notice(str(exc))
         return 1
     finally:
-        shutil.rmtree(directory, ignore_errors=True)
+        try:
+            deaf()
+        finally:
+            deaf()               # a signal that came first may have interrupted the line above
+            if directory:
+                discard(directory)
+            try:
+                os.write(1, b'\x1b[>4;0m')
+                termios.tcsetattr(0, termios.TCSANOW, before)
+            except (OSError, termios.error):
+                pass             # the terminal is gone
 
 
 def act(tm, client, decision, notice):
@@ -1330,7 +1662,7 @@ def land(tm, pid, row, before, text, end):
         go()
         if text.strip() and '\t' not in before + text:
             # Step back one cell and search forward: tmux highlights every hit and n / N go on from here.
-            tm(*send('cursor-left'), ';', *send('search-forward-text', '--', text))
+            tm(*send('cursor-left'), ';', *send('search-forward-text', '--', literal(text)))
             if not on_match():
                 tm(*send('history-top'))
                 go()
@@ -1339,8 +1671,8 @@ def land(tm, pid, row, before, text, end):
 
 
 def create(tm, client, name, notice):
-    literal = name.replace('#', '##')
-    if tm.ok('has-session', '-t', '=' + name):
+    # tmux puts _ for the . and : of a new name.
+    if re.sub('[.:]', '_', name) in tm('list-sessions', '-F', '#{session_name}').split('\n'):
         return notice(f"session '{name}' already exists (Enter jumps to it)")
     cwd = HOME
     # Some zoxide stand-ins take one argument and no --: never pass an option-like name.
@@ -1356,8 +1688,8 @@ def create(tm, client, name, notice):
     try:
         # Hooks may split the new window at once: give it the client's width, not default-size.
         width = of_client(tm, client, '#{client_width}')
-        sid = tm('new-session', '-dP', '-x', width, '-F', '#{session_id}', '-s', literal,
-                 '-c', cwd.replace('#', '##'))
+        sid = tm('new-session', '-dP', '-x', width, '-F', '#{session_id}', '-s', literal(name.replace('#', '##')),
+                 '-c', literal(cwd.replace('#', '##')))
         tm('switch-client', '-c', client, '-t', sid)
     except TmuxError as exc:
         notice(str(exc))

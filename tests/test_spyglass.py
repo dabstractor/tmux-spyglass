@@ -10,6 +10,7 @@ need software this repository does not ship and are skipped without it:
 """
 import os
 import re
+import signal
 import subprocess
 import sys
 import time
@@ -100,7 +101,10 @@ class Case(unittest.TestCase):
         return next((r.strip('▌ ') for r in self.rows() if r.startswith('▌')), '')
 
     def wait_row(self, text):
-        return self.lab.until(lambda: text in self.current(), f'row {text!r} highlighted')
+        # Twice: the row may be passed over while the cursor of a new list is still being placed.
+        def probe():
+            return text in self.current() and (time.sleep(.15) or text in self.current())
+        return self.lab.until(probe, f'row {text!r} highlighted')
 
     def wait_rows(self, *texts):
         want = list(texts)
@@ -112,6 +116,22 @@ class Case(unittest.TestCase):
             self.lab.until(probe, 'rows')
         except AssertionError:
             self.fail(f'wanted {want}, have {self.rows()}\n' + self.lab.screen())
+
+    def runs(self):
+        """The private directories of runs."""
+        return [self.lab.run / name for name in os.listdir(self.lab.run) if name.startswith('tmux-spyglass.')]
+
+    def picker(self):
+        """Process ids of the pickers in the popups of this server."""
+        out = subprocess.run(['pgrep', '-f', f'^[^ ]*python[^ ]* -ISB .*spyglass.py run {self.lab.inner} '], capture_output=True, text=True).stdout
+        return [int(pid) for pid in out.split()]
+
+    def shim(self, name, script):
+        path = self.lab.dir / 'shims' / name
+        path.parent.mkdir(exist_ok=True)
+        path.write_text('#!/bin/sh\n' + script)
+        path.chmod(0o755)
+        self.tm('set-environment', '-g', 'PATH', f"{path.parent}:{os.environ['PATH']}")
 
     def closed(self):
         self.lab.gone(' spyglass ')
@@ -207,6 +227,113 @@ class Picking(Case):
         self.assertFalse((self.lab.home / 'x').exists())
 
 
+    def test_keys_typed_while_the_popup_opens_are_kept(self):
+        # A slow start, so that the keys come before the picker can read them.
+        self.shim('python3', f'sleep .5; exec {sys.executable} "$@"\n')
+        self.keys('C-b', 'g')
+        self.see(' spyglass ')
+        self.keys('s', 'e', 'r', 'v', 'Enter')
+        self.closed()
+        self.assertEqual(self.lab.focus()[0], 'web')
+
+    def test_pasted_control_bytes_are_not_keys(self):
+        log = self.closer()
+        self.open()
+        # ^H closes, CR and LF choose, ESC leaves, ^U clears, ^R starts deep search.
+        self.keys('-H', *(f'{b:02x}' for b in b'\x1b[200~\nse\x08r\r\nv\x15\x12\x1be\x7f\n\x1b[201~'))
+        self.lab.until(lambda: self.prompt() == 'panes > ser ve', 'text only')
+        self.keys('-H', *(f'{b:02x}' for b in b'\x1b[200~\x08\x1b\x7f\r\x1b[201~'))
+        time.sleep(.5)
+        self.assertEqual(self.prompt(), 'panes > ser ve')
+        self.assertFalse(log.exists())
+        self.assertEqual(self.lab.focus()[0], 'main')
+        self.keys('C-u')                                       # keys work again
+        self.lab.until(lambda: self.prompt() == 'panes >', 'cleared')
+
+
+class Leftovers(Case):
+    """Pane text must not stay on disk once the popup is gone, whatever ended it."""
+    def searched(self):
+        self.fill('web:0', 'secret needle\n')
+        self.open()
+        self.keys('C-r')
+        self.see('search >')
+        self.type('needle')
+        self.see_preview('match 1/1')
+        self.assertTrue(self.runs())
+
+    def swept(self):
+        self.lab.until(lambda: not self.runs(), 'private directory removed')
+        time.sleep(.3)
+        self.assertEqual(self.runs(), [])
+
+    def test_detach(self):
+        self.searched()
+        self.tm('detach-client', '-s', 'main')
+        self.swept()
+
+    def test_popup_closed(self):
+        self.searched()
+        self.tm('display-popup', '-C', '-c', self.lab.client)
+        self.swept()
+
+    def test_terminal_death(self):
+        self.searched()
+        self.lab.raw(self.lab.outer, '-N', 'kill-server')
+        self.swept()
+
+    def test_server_death(self):
+        self.searched()
+        self.tm('kill-server')
+        self.swept()
+
+    def test_several_signals(self):
+        self.searched()
+        pid, = self.picker()
+        for sig in (signal.SIGHUP, signal.SIGTERM, signal.SIGTERM, signal.SIGHUP):
+            try:
+                os.kill(pid, sig)
+            except ProcessLookupError:
+                break
+            time.sleep(.001)
+        self.swept()
+
+    def test_a_dead_run_is_swept_and_nothing_else(self):
+        self.searched()
+        dead, = self.runs()
+        os.kill(self.picker()[0], signal.SIGKILL)
+        self.closed()
+        self.assertTrue(dead.exists())
+        # Not ours, or not certainly dead: no lock, a symlink, another mode.
+        (self.lab.run / 'tmux-spyglass.nolock').mkdir(mode=0o700)
+        real = self.lab.run / 'elsewhere'
+        real.mkdir(mode=0o700)
+        (real / 'lock').touch()
+        (self.lab.run / 'tmux-spyglass.link').symlink_to(real)
+        public = self.lab.run / 'tmux-spyglass.public'
+        public.mkdir()
+        public.chmod(0o755)
+        (public / 'lock').touch()
+        keep = {'tmux-spyglass.nolock', 'tmux-spyglass.link', 'tmux-spyglass.public'}
+        self.open()
+        self.assertFalse(dead.exists())
+        live, = {d.name for d in self.runs()} - keep
+        # A second run, from another client, leaves the first one alone.
+        self.lab.raw(self.lab.outer, '-N', 'new-window', '-d', '-t', 'term', f"exec tmux -N -S '{self.lab.inner}' attach -t web")
+        self.lab.until(lambda: len(self.tm('list-clients').splitlines()) == 2, 'second client')
+        other = next(c for c in self.tm('list-clients', '-F', '#{client_name}').split() if c != self.lab.client)
+        opener = subprocess.Popen([ROOT / 'scripts/open.sh', self.lab.inner, other, self.tm('display', '-p', '-t', 'web:', '#{pane_id}')],
+                                  env=self.lab.env)
+        self.addCleanup(opener.wait, 5)
+        self.lab.until(lambda: len(self.picker()) == 2 and len(self.runs()) == 5, 'second run')
+        time.sleep(.5)
+        self.assertLessEqual(keep | {live}, {d.name for d in self.runs()})
+        self.assertTrue((real / 'lock').exists() and (public / 'lock').exists())
+        self.type('serve')
+        self.wait_row('serve')
+        self.tm('detach-client', '-t', other)
+
+
 class Creating(Case):
     def setup_panes(self):
         super().setup_panes()
@@ -242,6 +369,33 @@ class Creating(Case):
             self.assertEqual(self.start_path(), str(self.lab.home))
         self.assertEqual((self.lab.home / 'queries').read_text(), 'query ap\nquery stale\n')
 
+    def test_a_trailing_semicolon_is_part_of_the_name(self):
+        for name, key in (('foo;', 'C-Space'), ('x;kill-server;', 'Enter'), ('back\\;', 'C-Space'), (';', 'C-Space')):
+            self.open()
+            self.type(name)
+            self.lab.until(lambda: self.prompt() == f'panes > {name}', 'typed')
+            self.keys(key)
+            self.closed()
+            shown = name.replace('\\', '\\\\')                  # tmux doubles a backslash in a name itself
+            self.lab.until(lambda: self.tm('display', '-p', '-c', self.lab.client, '#{session_name}') == shown, 'switched')
+            self.assertEqual(self.start_path(), str(self.lab.home))
+        self.open()
+        self.type('foo;')
+        self.keys('C-Space')
+        self.see("session 'foo;' already exists")
+
+    def test_a_resize_while_the_session_is_made(self):
+        self.shim('zoxide', 'touch "$HOME/asked"; sleep 1; exit 1\n')
+        self.open()
+        self.type('fresh')
+        self.see('no match')
+        self.keys('Enter')
+        self.lab.until((self.lab.home / 'asked').exists, 'zoxide runs')
+        for pid in self.picker():
+            os.kill(pid, signal.SIGWINCH)
+        self.closed()
+        self.lab.until(lambda: self.lab.focus()[0] == 'fresh', 'switched')
+
     def test_ctrl_space_refuses_an_existing_name(self):
         self.open()
         self.type('api')
@@ -264,7 +418,7 @@ class Closing(Case):
             time.sleep(.2)
         gone = self.tm('display', '-p', '-t', 'api:0.0', '#{pane_id}')
         self.keys('M-BSpace')
-        self.see('closed: your undo key brings it back')
+        self.see('closed: your undo key works for a short time')
         self.wait_rows('api', '0 edit', '1 logs')
         self.wait_row('0   edit')                              # the neighbour, not the top
         self.assertEqual(self.prompt(), 'panes > api')         # query kept
@@ -272,6 +426,94 @@ class Closing(Case):
         self.assertIn(gone, self.lab.panes())                  # alive
         self.assertEqual(self.lab.focus()[0], 'main')          # the client is back where it was
         self.assertEqual(self.tm('display', '-p', '-t', 'api:', '#{window_name}'), 'logs')
+
+    def test_typing_and_closing_at_once(self):
+        """The list follows the query with a delay: what it shows meanwhile was not asked for."""
+        log = self.closer()
+        want = self.tm('display', '-p', '-t', 'web:0', '#{pane_id}')
+        for delay in (0, 0, .02, .04, .06, .09, .13):
+            self.open()
+            if delay:
+                self.type('serve')
+                time.sleep(delay)
+                self.keys('M-BSpace')
+            else:
+                self.keys('s', 'e', 'r', 'v', 'e', 'M-BSpace')
+            self.see('closed: ')                               # or "not closed: "
+            time.sleep(.3)
+            asked = log.read_text().split()[0] if log.exists() else None
+            self.assertIn(asked, (None, want), f'after {delay} s')
+            if not delay:
+                self.see('not closed: the list was changing')
+            self.keys('Escape')
+            self.closed()
+            if asked:
+                break
+
+    def test_repeated_presses_close_only_what_was_on_display(self):
+        self.tm('new-session', '-d', '-s', 'many', '-n', 'item0')
+        for n in range(1, 12):
+            self.tm('new-window', '-t', 'many:', '-n', f'item{n}x')
+        log = self.closer()
+        closed = lambda: [l.split()[0] for l in log.read_text().splitlines()] if log.exists() else []
+        ids = self.tm('list-panes', '-s', '-t', 'many', '-F', '#{pane_id}').split()
+        self.open()
+        self.type('item')
+        self.lab.until(lambda: len(self.rows()) == 13, 'filtered')
+        while 'item5x' not in self.current():
+            self.keys('Down')
+            time.sleep(.15)
+        self.keys(*['M-BSpace'] * 8)                           # all of them before the first has any effect
+        self.see('closed one pane only')
+        self.wait_row('item6x')
+        time.sleep(.5)
+        self.assertEqual(closed(), [ids[5]])
+        # A press while the closed pane is still listed neither closes nor moves the cursor away.
+        self.keys('M-BSpace')
+        self.lab.until(lambda: len(closed()) == 2, 'closed')
+        for _ in range(3):
+            time.sleep(.04)
+            self.keys('M-BSpace')
+        time.sleep(1)
+        got = closed()
+        self.assertEqual(got, ids[5:5 + len(got)])             # no skipping, no way back to the top
+        self.wait_row(f'item{5 + len(got)}x')
+
+    def test_a_close_command_that_leaves_something_running(self):
+        log = self.closer()
+        command = self.tm('show', '-gv', '@spyglass-close-command')
+        self.tm('set', '-g', '@spyglass-close-command', f'sleep 8 & {command}')
+        self.open()
+        self.type('logs')
+        self.wait_row('logs')
+        started = time.monotonic()
+        self.keys('M-BSpace')
+        self.see('closed: your undo')
+        self.assertLess(time.monotonic() - started, 4)
+        self.assertTrue(log.exists())
+
+    def test_the_promise_of_an_undo_does_not_stay(self):
+        self.closer()
+        self.open()
+        self.type('logs')
+        self.wait_row('logs')
+        self.keys('M-BSpace')
+        self.see('closed: your undo key works for a short time')
+        self.lab.gone('closed: your undo', timeout=11)
+        self.see('jump/new')
+
+    def test_a_pane_that_is_gone_is_reported(self):
+        self.closer()
+        self.open()
+        self.type('api')
+        self.wait_row('edit')
+        self.keys('Up')
+        self.wait_row('logs')
+        self.tm('kill-pane', '-t', 'api:1')
+        self.keys('M-BSpace')
+        self.see('not closed: that pane is already gone')
+        self.wait_rows('api', '0.0 edit', '0.1 edit')
+        self.wait_row('0.1')
 
     def test_without_a_soft_close_nothing_is_closed(self):
         before = self.lab.panes()
@@ -432,7 +674,8 @@ class ClosingExtended(Closing):
             self.tm('set', '-s', 'extended-keys-format', fmt)
             self.open()
             self.type('api')
-            self.lab.until(lambda: self.current(), 'a row')
+            self.wait_row('cat')
+            self.lab.until(lambda: len(self.rows()) in (3, 4), 'filtered')
             time.sleep(.3)
             before = len(log.read_text().splitlines()) if log.exists() else 0
             self.keys('-H', *'1b 5b 31 32 37 3b 35 75'.split())
@@ -543,6 +786,7 @@ class ClosingWithScript(Case):
         self.addCleanup(lambda: (other.stdin.close(), other.wait(5)))
         self.lab.until(lambda: len(self.tm('list-clients').splitlines()) == 2, 'second client')
         web = self.tm('display', '-p', '-t', 'web:', '#{pane_id}')
+        home = self.lab.focus()[1]
         self.keys('C-b', 'g')
         self.see('jump/new')
         self.type('serve')
@@ -551,6 +795,10 @@ class ClosingWithScript(Case):
         self.see('not closed: ')
         self.assertIn('shared', self.lab.screen())
         self.assertIn(web, self.visible())
+        self.keys('Escape')
+        self.closed()
+        self.assertEqual(self.lab.focus(), ['main', home])
+        self.assertEqual(self.tm('display', '-p', '-t', 'web:', '#{window_name}'), 'serve')
 
 
 @unittest.skipUnless(PLUGIN, 'SPYGLASS_TEST_PLUGIN is not set')
@@ -598,6 +846,64 @@ class Searching(Case):
         self.keys('C-r')
         self.see('search >')
         self.type(query)
+
+    def test_typing_and_closing_at_once(self):
+        log = self.closer()
+        self.fill('web:0', 'only here\n')
+        want = self.tm('display', '-p', '-t', 'web:0', '#{pane_id}')
+        for delay in (0, .06, .1, .15, .2, .25):
+            self.search('only here')
+            time.sleep(delay)
+            self.keys('M-BSpace')
+            self.see('closed: ')
+            time.sleep(.3)
+            asked = log.read_text().split()[0] if log.exists() else None
+            self.assertIn(asked, (None, want), f'after {delay} s')
+            self.keys('Escape')
+            self.closed()
+            if asked:
+                break
+
+    def test_changed_toggles_and_closing_at_once(self):
+        log = self.closer()
+        self.search('NEEDLE')
+        self.wait_row('logs')
+        self.keys('M-c', 'M-BSpace')                           # with case:exact this pane has no match
+        self.see('not closed: the list was changing')
+        time.sleep(.5)
+        self.assertFalse(log.exists())
+
+    def test_enter_while_the_search_runs(self):
+        for n in range(30):
+            self.tm('new-window', '-d', '-t', 'web:', '-n', f'w{n}', f'seq 1 3000; echo uniq{n}x; exec cat')
+        self.lab.until(lambda: 'uniq29x' in self.tm('capture-pane', '-p', '-t', 'web:w29'), 'panes filled')
+        for n in range(8):
+            self.search(f'uniq{n}x')
+            time.sleep(.1 + .01 * n)
+            self.keys('Enter')
+            self.closed()
+            self.assertEqual(self.tm('display', '-p', '-c', self.lab.client, '#{window_name}'), f'w{n}')
+            self.tm('copy-mode', '-q', '-t', self.lab.focus()[1])
+            self.tm('switch-client', '-c', self.lab.client, '-t', 'main')
+
+    def test_a_capture_cut_short_does_not_end_searching(self):
+        self.open()
+        run, = self.runs()
+        (run / 'cap.new').symlink_to('cap.1')
+        self.keys('C-r')
+        self.type('needle')
+        self.wait_rows('api', '1 logs cat 1', 'web', '0 serve cat 4')
+
+    def test_landing_on_text_that_ends_in_a_semicolon(self):
+        self.tm('set', '-g', 'mode-keys', 'vi')
+        self.fill('web:0', 'let x = 1\nlet y = one;\n')
+        self.search('y = one;')
+        self.see_preview('match 1/1')
+        self.keys('Enter')
+        self.closed()
+        get = lambda f: self.tm('display', '-p', '-t', 'web:', f)
+        self.lab.until(lambda: get('#{copy_cursor_x}') == '4', 'cursor on the match')
+        self.assertEqual(get('#{search_match}'), 'y = one;')
 
     def test_match_is_in_view_and_steps_wrap(self):
         self.search('needle')
@@ -841,6 +1147,41 @@ class Files(Case):
         self.closed()
         self.assertEqual(self.lab.focus()[0], 'web')
 
+    def test_nothing_is_closed_from_a_list_of_files(self):
+        log = self.closer()
+        self.keys('Escape')
+        self.closed()
+        for keys in (['M-BSpace'], ['C-u', 'M-BSpace', 'M-BSpace']):
+            self.open()
+            self.keys('C-r', 'M-s', *'needle', *keys)
+            self.see('closed: ')
+            self.wait_rows(*(['api', '1 logs', 'deep.txt', 'web', '0 serve', '.hidden', 'a.txt'] if len(keys) == 1 else
+                             ['api', '0.0', '0.1', '1 logs', 'main', '0 ', 'web', '0 serve']))
+            self.assertFalse(log.exists())
+            self.keys('Escape')
+            self.closed()
+
+    def test_a_newline_in_a_file_name(self):
+        (self.root / 'odd\nname.txt').write_text('needle\n' * 3)
+        self.type('needle')
+        self.wait_rows('api', '1 logs', 'deep.txt 1', 'web', '0 serve', '.hidden/h.txt 1', 'a.txt 2', 'odd name.txt 3')
+        self.keys('Up')
+        self.wait_row('odd name.txt')
+        self.see_preview('match 1/3')
+
+    def test_a_very_long_line(self):
+        self.lab.see('files >')
+        with open(self.root / 'long.txt', 'w') as f:
+            f.write('é ' * 5_000_000 + 'faraway one ' + 'x' * 16_000_000 + ' faraway two\nshort\n')
+        started = time.monotonic()
+        self.type('faraway')
+        self.see_preview('match 1/2')
+        self.see_preview('é é faraway one xxx')
+        self.keys('M-n')
+        self.see_preview('match 2/2')
+        self.see_preview('xxx faraway two')
+        self.assertLess(time.monotonic() - started, 6)
+
     def test_bad_regex(self):
         self.type('[a')
         self.see('regex: missing terminating ]')
@@ -905,6 +1246,60 @@ class ExtendedKeys(unittest.TestCase):
                           b'\x1b[9;2u': b'\x1b[Z', b'\x1b[114;5u': b'\x12', b'\x1b[110;3u': b'\x1bn',
                           b'\x1b[A': b'\x1b[A', b'\x1b[1;5C': b'\x1b[1;5C', b'\x1b': b'\x1b'}.items():
             self.assertEqual(spyglass.CSI_U.sub(spyglass.legacy, b'a' + raw + b'b'), b'a' + want + b'b', raw)
+
+
+class Pasting(unittest.TestCase):
+    """However the reads split it, a paste is text only, and what follows it is keys again."""
+    @classmethod
+    def setUpClass(cls):
+        sys.path.insert(0, str(ROOT / 'scripts'))
+
+    def feed(self, *reads, **kw):
+        import spyglass
+        keys = spyglass.Keys(**kw)
+        return b''.join(keys.feed(r) for r in reads)
+
+    def test_every_split(self):
+        raw = b'a\x1b[200~\n x\x08\r\n\ty\x1b[127;5u\x1b\x7f\x00\xc3\xa9\r\n\x1b[201~\x08\x1b[127;5u'
+        want = b'a\x1b[200~ x y[127;5u\xc3\xa9\x1b[201~\x08\x08'
+        self.assertEqual(self.feed(raw), want)
+        self.assertEqual(self.feed(*(raw[i:i + 1] for i in range(len(raw)))), want)
+        for i in range(len(raw)):
+            self.assertEqual(self.feed(raw[:i], raw[i:]), want, i)
+
+    def test_a_start_that_stalls(self):
+        import spyglass
+        keys = spyglass.Keys()
+        out = keys.feed(b'\x1b') + keys.flush() + keys.feed(b'[200~\x08a\x1b[201~\x08')
+        self.assertEqual(out, b'\x1ba\x1b[201~\x08')
+
+    def test_a_lost_end_does_not_lock_the_user_in(self):
+        import spyglass
+        keys = spyglass.Keys()
+        keys.feed(b'\x1b[200~abc')
+        self.assertEqual(keys.feed(b'\x08\r', idle=5), b'')
+        keys.feed(b'\x1b', idle=5)
+        self.assertEqual(keys.flush(), b'\x1b')
+
+    def test_only_the_gated_key_is_held_back(self):
+        self.assertEqual(self.feed(b'a\x1b\x7f\x7f\x1b[A\x08', gated={b'\x1b\x7f'}, gate=lambda: False), b'a\x7f\x1b[A\x08')
+
+
+class Drawing(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        sys.path.insert(0, str(ROOT / 'scripts'))
+
+    def test_no_control_byte_gets_through(self):
+        import spyglass
+        for text in ('a\x0e\x07q\x9b\x08\x0fb', 'a\x07\x9bb'):
+            drawn = spyglass.plain(spyglass.paint(text, (), 0, 80)[0])
+            self.assertTrue(drawn.isprintable(), ascii(drawn))
+        self.assertIn('─', spyglass.paint('\x0eq', (), 0, 80)[0])
+
+    def test_colour_set_beyond_the_edge_reaches_the_next_line(self):
+        import spyglass
+        self.assertEqual(spyglass.paint('x' * 50 + '\x1b[31mred', (), 0, 10)[1], '\x1b[31m')
 
 
 class Plugin(Case):

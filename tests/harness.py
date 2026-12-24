@@ -56,6 +56,8 @@ class Lab:
         self.raw(self.outer, '-N', 'send-keys', '-t', 'term', *names)
 
     def type(self, text):
+        if text.endswith(';'):
+            text = text[:-1] + '\\;'        # tmux would take it for the end of the command
         self.raw(self.outer, '-N', 'send-keys', '-t', 'term', '-l', '--', text)
 
     def screen(self, colour=False):

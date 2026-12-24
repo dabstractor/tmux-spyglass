@@ -94,9 +94,11 @@ Spyglass never kills a pane. It uses, in this order:
 
 With neither, it says so and does nothing.
 
-Soft-close tools act on the pane their client is looking at and give the undo to that client. So spyglass switches the client to the pane behind the popup, runs the command and switches back. Your hooks do not run for its own switches (tmux 3.8 or newer). **Leave the popup and press your usual undo key.** Panes parked by either tool (`@soft-close-pending` or `@tmux_close_pending` set on their session) are not listed.
+Soft-close tools act on the pane their client is looking at and give the undo to that client. So spyglass switches the client to the pane behind the popup, runs the command and switches back. Your hooks do not run for its own switches (tmux 3.8 or newer). **Leave the popup and press your usual undo key, soon:** the tool's own time limit for undo runs while the popup is open. Panes parked by either tool (`@soft-close-pending` or `@tmux_close_pending` set on their session) are not listed.
 
 If the command leaves the pane open, the header shows its reason.
+
+The close key acts only on a pane you could see highlighted when you pressed it. Pressed while the list is still catching up with the query, or again before the last close has finished, it closes nothing and the header says so.
 
 ### Ctrl+Backspace
 
@@ -109,6 +111,12 @@ To close with Alt+Backspace only: `set -g @spyglass-close-keys alt-bspace`.
 Lines that a pane wrapped are searched as one line, so a match may cross a wrap; if the preview is too narrow for such a match, it draws those rows as one. The number after a pane or file is its count of matches. Enter on a pane opens copy mode with the current match under the cursor; `n` and `N` go on from there to the same text.
 
 **Files** searches the directories the panes are in. `$HOME`, everything above it and `/` are skipped, which the header says, and directories inside another one are searched once. A file is listed under the pane whose directory holds it; Enter jumps to that pane. `.git` is always skipped.
+
+## Privacy and temporary files
+
+Deep search writes the text of the panes to a directory only you can read, in `$TMPDIR` or `/tmp`, and removes it when the popup ends, also when the client detaches or the terminal or server dies. If spyglass itself is killed with `SIGKILL`, the next start removes it.
+
+Pasted text only ever becomes part of the query: line ends and tabs turn into spaces, other control characters are dropped. This relies on bracketed paste, which tmux and nearly all terminals support.
 
 ## Launching it yourself
 
@@ -125,7 +133,8 @@ It also works inside nested `if-shell` branches.
 
 ## Limits
 
-- Pane text is captured when a deep search starts and again once it is 15 seconds old.
+- Pane text is captured when a deep search starts and again once it is 15 seconds old. That is the whole scrollback of every pane, in memory if `/tmp` is.
+- The preview of a file shows at most 16 KB of a line, around the match.
 - Stepping covers the first 5000 matches of a pane or file.
 - Closing a pane in another session can change what `switch-client -l` returns to if there was no previous session, or if that session is on another client, waiting for its undo or showing an alert.
 - When a close tool ends a whole session it moves the client to another one itself. Hooks see that move and the way back.
