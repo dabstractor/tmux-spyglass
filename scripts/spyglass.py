@@ -570,6 +570,7 @@ def fzf_env():
 
 # ---------------------------------------------------------------- preview ----
 ESCAPE = re.compile(r'\x1b\[([\d;:]*)m|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[[^@-~]*[@-~]|\x1b[()].|[\x0e\x0f]')
+RAW = re.compile(r'[\x00-\x08\x0a-\x1f\x7f-\x9f]')
 ACS = dict(zip('`afgjklmnopqrstuvwxyz{|}~', '◆▒°±┘┐┌└┼⎺⎻─⎼⎽├┤┴┬│≤≥π≠£·'))
 
 
@@ -630,8 +631,9 @@ def show(lines, first, marks, now, title, coloured=None):
     marks: [(hit, row, start, end)] in characters; a hit that crosses a wrap has one for each row."""
     height = number(os.environ.get('FZF_PREVIEW_LINES'), 40) - 1
     width = number(os.environ.get('FZF_PREVIEW_COLUMNS'), 80)
-    source = list(coloured or lines)
     lines = list(lines)
+    # Only tmux's own captures carry escape sequences to obey; in a file they are text, one cell each.
+    source = list(coloured) if coloured else [RAW.sub('·', line) for line in lines]
     marks = [(n, row - first, s, e) for n, row, s, e in marks if first <= row < first + len(lines)]
 
     def column(row, index):

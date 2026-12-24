@@ -1321,6 +1321,17 @@ class Drawing(unittest.TestCase):
             self.assertTrue(drawn.isprintable(), ascii(drawn))
         self.assertIn('─', spyglass.paint('\x0eq', (), 0, 80)[0])
 
+    def test_escapes_in_a_file_are_text(self):
+        import contextlib
+        import io
+        import spyglass
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            spyglass.show(['\x1b[31mred \x0equax needle', 'quax'], 0, [(0, 0, 15, 21)], 0, 'title')
+        self.assertIn(spyglass.HIT_NOW + 'needle', out.getvalue())
+        self.assertNotIn('\x1b[31m', out.getvalue())
+        self.assertEqual(spyglass.plain(out.getvalue()).split('\n')[1:3], ['·[31mred ·quax needle', 'quax'])
+
     def test_colour_set_beyond_the_edge_reaches_the_next_line(self):
         import spyglass
         self.assertEqual(spyglass.paint('x' * 50 + '\x1b[31mred', (), 0, 10)[1], '\x1b[31m')
