@@ -745,6 +745,29 @@ class Files(Case):
         self.see('stopped after 1s')
 
 
+    def test_result_cap(self):
+        self.keys('Escape')
+        self.closed()
+        self.tm('set', '-g', '@spyglass-files-max', '1')
+        self.open()
+        self.keys('C-r', 'M-s')
+        self.see('files >')
+        self.type('needle')
+        self.see('first 1 files only')
+        self.assertEqual(len([r for r in self.rows() if '.txt' in r]), 1)
+
+
+class ExtendedKeys(unittest.TestCase):
+    def test_translation(self):
+        sys.path.insert(0, str(ROOT / 'scripts'))
+        import spyglass
+        for raw, want in {b'\x1b[127;5u': b'\x08', b'\x1b[27;5;127~': b'\x08', b'\x1b[127;2u': b'\x7f',
+                          b'\x1b[127;3u': b'\x1b\x7f', b'\x1b[13;2u': b'\r', b'\x1b[32;2u': b' ', b'\x1b[32;5u': b'\0',
+                          b'\x1b[9;2u': b'\x1b[Z', b'\x1b[114;5u': b'\x12', b'\x1b[110;3u': b'\x1bn',
+                          b'\x1b[A': b'\x1b[A', b'\x1b[1;5C': b'\x1b[1;5C', b'\x1b': b'\x1b'}.items():
+            self.assertEqual(spyglass.CSI_U.sub(spyglass.legacy, b'a' + raw + b'b'), b'a' + want + b'b', raw)
+
+
 class Plugin(Case):
     def load(self):
         pid = self.tm('display', '-p', '#{pid}')

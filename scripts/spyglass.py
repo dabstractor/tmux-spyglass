@@ -29,7 +29,7 @@ import unicodedata
 ME = os.path.realpath(__file__)
 HOME = os.path.expanduser('~')
 PENDING = '#{&&:#{==:#{@tmux_close_pending},},#{==:#{@soft-close-pending},}}'
-CAPTURE_AGE = 5          # seconds before pane text is captured again
+CAPTURE_AGE = 15         # seconds before pane text is captured again
 MAX_PREVIEW_HITS = 5000  # matches of one pane or file that can be stepped through
 
 OPTIONS = {
@@ -104,6 +104,7 @@ class Picker:
         self.query = os.environ.get('FZF_QUERY', '')
         self.gen = str(os.getpid())
         self.rows = []
+        self.closing = []    # the panes listed when a close began
         self.facts = ''      # shown in the header: roots, limits
 
     def path(self, name):
@@ -275,6 +276,9 @@ class Picker:
         except OSError:
             pass
         old = os.path.realpath(link)
+        for name in os.listdir(self.dir):        # left by captures that a keystroke cut short
+            if name.startswith('cap.') and self.path(name) != old:
+                shutil.rmtree(self.path(name), ignore_errors=True)
         new = self.path(f'cap.{self.gen}')
         os.mkdir(new)
         jobs = []
@@ -663,7 +667,7 @@ def split_key(key):
 
 
 def callback(name, *args):
-    return f'{sys.executable} -ISB {shlex.quote(ME)} cb {name}' + ''.join(' ' + a for a in args)
+    return f'{shlex.quote(sys.executable)} -ISB {shlex.quote(ME)} cb {name}' + ''.join(' ' + a for a in args)
 
 
 RELOAD = 'reload-sync(exec ' + callback('list') + ')'
