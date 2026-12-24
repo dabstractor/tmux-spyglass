@@ -15,6 +15,8 @@ d directory heading, i information, p pane, f file. Only p can be closed.
 The query never enters a command string: it travels in fzf's FZF_QUERY
 environment variable and reaches rg as one argument after -e.
 """
+import bisect
+import itertools
 import json
 import os
 import re
@@ -266,7 +268,9 @@ class Picker:
         return found, '', stopped
 
     def capture(self, panes):
-        """Text of every pane: <pane>.n history and screen, <pane>.a the screen behind a full-screen app."""
+        """Text of every pane: <pane>.n history and screen, <pane>.a the screen behind a full-screen app.
+
+        Lines that the pane wrapped are joined, so a match may cross a wrap."""
         link = self.path('cap')
         have = {p['pid'] for p in panes}
         try:
@@ -283,6 +287,16 @@ class Picker:
         os.mkdir(new)
         jobs = []
         seen = set()
+
+        def finish(path, job):
+            job.wait()
+            # -J keeps blanks at line ends, which would keep "word$" from matching.
+            with open(path, 'rb') as f:
+                text = f.read()
+            if b' \n' in text:
+                with open(path, 'wb') as f:
+                    f.write(b'\n'.join([line.rstrip(b' ') for line in text.split(b'\n')]))
+
         for p in panes:
             pid = p['pid']
             if pid in seen:
@@ -292,13 +306,13 @@ class Picker:
                 if suffix == 'a' and p['alt'] != '1':
                     continue
                 with open(f'{new}/{pid}.{suffix}', 'wb') as out:
-                    jobs.append(subprocess.Popen(
-                        [*self.tm.argv, 'capture-pane', '-p', *flags, '-t', pid], env=self.tm.env,
-                        stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.DEVNULL))
+                    jobs.append((out.name, subprocess.Popen(
+                        [*self.tm.argv, 'capture-pane', '-p', '-J', *flags, '-t', pid], env=self.tm.env,
+                        stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.DEVNULL)))
                 if len(jobs) >= 8:
-                    jobs.pop(0).wait()
+                    finish(*jobs.pop(0))
         for job in jobs:
-            job.wait()
+            finish(*job)
         os.symlink(os.path.basename(new), link + '.new')
         os.replace(link + '.new', link)
         if old != link:
@@ -435,7 +449,7 @@ class Picker:
         return hits
 
     def pane_hits(self, pid):
-        """[(suffix, line, start, end)] over the pane's captures."""
+        """[(suffix, joined line, start, end)] over the pane's captures."""
         cap = os.path.realpath(self.path('cap'))
         return cap, [(suffix, *hit) for suffix in 'na' if os.path.exists(f'{cap}/{pid}.{suffix}')
                      for hit in self.matches(f'{cap}/{pid}.{suffix}', text=True)]
@@ -543,35 +557,127 @@ def paint(line, spans, left, width, style='', acs=False):
     return ''.join(out), style, acs
 
 
-def show(lines, first, hits, now, title, coloured=None):
-    """Print a window of lines, `first` being the number of lines[0], with the current hit in view."""
+def show(lines, first, marks, now, title, coloured=None):
+    """Print a window of rows, `first` being the number of lines[0], with the current hit in view.
+
+    marks: [(hit, row, start, end)] in characters; a hit that crosses a wrap has one for each row."""
     height = number(os.environ.get('FZF_PREVIEW_LINES'), 40) - 1
     width = number(os.environ.get('FZF_PREVIEW_COLUMNS'), 80)
-    row, start, end = hits[now]
+    source = list(coloured or lines)
+    lines = list(lines)
+    marks = [(n, row - first, s, e) for n, row, s, e in marks if first <= row < first + len(lines)]
 
-    def chars(line, offset):
-        return len(line.encode(errors='surrogateescape')[:offset].decode(errors='replace'))
+    def column(row, index):
+        return sum(8 if c == '\t' else cells(c) for c in lines[row][:index])
 
-    text = lines[row - first]
-    column = sum(8 if c == '\t' else cells(c) for c in text[:chars(text, end)])
-    left = max(0, column - width // 2) if column > width - 1 else 0
+    mine = [m[1:] for m in marks if m[0] == now]
+    row, start, end = mine[0]
+    last = mine[-1][0]
+    if last > row and column(row, end) > width - 1:
+        # The rows are wider than the preview, so the two ends of the hit cannot both be seen
+        # one below the other: draw its rows as the one line they are.
+        before = [0]
+        for line in lines[row:last]:
+            before.append(before[-1] + len(line))
+        marks = [(n, row, s + before[r - row], e + before[r - row]) if row <= r <= last else
+                 (n, r - (last - row) if r > last else r, s, e) for n, r, s, e in marks]
+        for text in (lines, source):
+            text[row:last + 1] = [''.join(text[row:last + 1])]
+        end = mine[-1][2] + before[-1]
+    left = 0
+    if column(row, end) > width - 1:
+        left = max(0, min(column(row, end) - width // 2, column(row, start)))
     spans = {}
-    for n, (line, s, e) in enumerate(hits):
-        if first <= line < first + len(lines):
-            t = lines[line - first]
-            s, e = chars(t, s), chars(t, e)
-            spans.setdefault(line, []).append((s, max(e, s + 1), HIT_NOW if n == now else HIT))
+    for n, r, s, e in marks:
+        spans.setdefault(r, []).append((s, max(e, s + 1), HIT_NOW if n == now else HIT))
     print(title)
     style, acs = '', False
-    source = coloured or lines
     out = []
     for n, line in enumerate(source[:height]):
-        mine = sorted(spans.get(first + n, ()))
-        if first + n == row and start == end and chars(text, start) >= len(text):
+        if n == row and start == end and start >= len(lines[row]):
             line += ' '                      # an empty match at the end of the line
-        drawn, style, acs = paint(line, mine, left, width, style, acs)
+        drawn, style, acs = paint(line, sorted(spans.get(n, ())), left, width, style, acs)
         out.append(drawn)
     print('\n'.join(out))
+
+
+def spread(rows, starts, line, spans):
+    """Turn byte spans of a joined line, in order, into [(row, start, end)] in characters for each."""
+    text = ''.join(rows[starts[line]:starts[line + 1]])
+    data = text.encode(errors='surrogateescape')
+    ends = list(itertools.accumulate(len(r) for r in rows[starts[line]:starts[line + 1]]))
+    seen = chars = 0
+    result = []
+    for span in spans:
+        at = []
+        for offset in span:
+            if offset < seen:
+                seen = chars = 0
+            chars += len(data[seen:offset].decode(errors='replace'))
+            seen = offset
+            at.append(chars)
+        start, end = at
+        n = min(bisect.bisect_right(ends, start), len(ends) - 1)
+        pieces = []
+        while True:
+            base = ends[n - 1] if n else 0
+            pieces.append((starts[line] + n, start - base, min(end, ends[n]) - base))
+            if end <= ends[n] or n == len(ends) - 1:
+                break
+            n += 1
+            start = ends[n - 1]
+        result.append(pieces)
+    return result
+
+
+def wrap(line, width):
+    """Break a line as a pane of this width does."""
+    if line.isascii() and '\t' not in line:
+        return [line[i:i + width] for i in range(0, len(line), width)] or ['']
+    rows, used = [''], 0
+    for c in line:
+        size = 8 - used % 8 if c == '\t' else cells(c)
+        if used + size > width and rows[-1]:
+            rows.append('')
+            used = 0
+        rows[-1] += c
+        used += size
+    return rows
+
+
+def pane_rows(pk, cap, pid, suffix, line):
+    """The pane's rows, and the first row of each joined line of the searched text (and one past the last).
+
+    Which rows belong together comes from a second look at the pane. If it moved
+    on meanwhile near the wanted line, the searched text is wrapped here instead."""
+    with open(f'{cap}/{pid}.{suffix}', encoding='utf-8', errors='surrogateescape', newline='\n') as f:
+        searched = f.read().removesuffix('\n').split('\n')
+    try:
+        rows, starts, wrapped = [], [], False
+        for row in pk.tm('capture-pane', '-p', '-F', '-N', '-T', *(('-a',) if suffix == 'a' else ('-S', '-')),
+                         '-t', pid).split('\n'):
+            flags, _, text = row.partition(' ')
+            if not wrapped:
+                starts.append(len(rows))
+            rows.append(text)
+            wrapped = 'W' in flags
+        starts.append(len(rows))
+        near = number(os.environ.get('FZF_PREVIEW_LINES'), 40)
+        if len(starts) > len(searched) and all(
+                ''.join(rows[starts[n]:starts[n + 1]]).rstrip(' ') == searched[n]
+                for n in range(max(0, line - near), min(len(searched), line + near))):
+            return rows[:starts[len(searched)]], starts[:len(searched) + 1]
+    except TmuxError:
+        pass
+    try:
+        width = int(pk.tm('display-message', '-p', '-t', pid, '#{pane_width}'))
+    except (TmuxError, ValueError):
+        width = 80
+    rows, starts = [], [0]
+    for text in searched:
+        rows += wrap(text, width)
+        starts.append(len(rows))
+    return rows, starts
 
 
 def window(total, row):
@@ -614,30 +720,40 @@ def preview_pane_hits(pk, pid):
     if not hits:
         return print('its text changed; search again')
     now = pk.position(pid) % len(hits)
-    suffix, row = hits[now][:2]
-    with open(f'{cap}/{pid}.{suffix}', encoding='utf-8', errors='surrogateescape', newline='\n') as f:
-        lines = f.read().split('\n')
-    first, last = window(len(lines), row)
-    lines = lines[first:last]
+    suffix, at = hits[now][:2]
+    rows, starts = pane_rows(pk, cap, pid, suffix, at)
+    by_line = {}
+    for n, (where, line, start, end) in enumerate(hits):
+        if where == suffix:
+            by_line.setdefault(line, []).append((n, (start, end)))
+
+    def marks(line):
+        numbers, spans = zip(*by_line[line])
+        return [(n, *piece) for n, pieces in zip(numbers, spread(rows, starts, line, spans)) for piece in pieces]
+
+    mine = [m[1] for m in marks(at) if m[0] == now]
+    row = mine[0]
+    first, last = window(len(rows), row)
+    last = min(len(rows), last + mine[-1] - row)       # show() may fold the rows of the hit into one
+    lines = rows[first:last]
     coloured = None
     try:
+        look = ['capture-pane', '-p', '-e', '-N', '-T', '-t', pid]
         if suffix == 'a':
-            coloured = pk.tm('capture-pane', '-p', '-e', '-a', '-t', pid).split('\n')[first:last]
+            coloured = pk.tm(*look, '-a').split('\n')[first:last]
         else:
             history = int(pk.tm('display-message', '-p', '-t', pid, '#{history_size}'))
-            coloured = pk.tm('capture-pane', '-p', '-e', '-S', str(first - history),
-                             '-E', str(last - 1 - history), '-t', pid).split('\n')
+            coloured = pk.tm(*look, '-S', str(first - history), '-E', str(last - 1 - history)).split('\n')
     except (TmuxError, ValueError):
         pass
-    # Colours come from a second look at the pane. If it moved on meanwhile, show the searched text.
+    # Colours come from one more look. If the pane moved on, show the text without them.
     coloured = (coloured or []) + [''] * (len(lines) - len(coloured or []))
     if [plain(l).rstrip() for l in coloured[:len(lines)]] != [l.rstrip() for l in lines]:
         coloured = None
-    mine = [h[1:] for h in hits if h[0] == suffix]
-    at = now if suffix == 'n' else now - (len(hits) - len(mine))
-    more = '+' if len(mine) >= MAX_PREVIEW_HITS else ''
+    more = '+' if sum(map(len, by_line.values())) >= MAX_PREVIEW_HITS else ''
     where = 'screen behind the app' if suffix == 'a' else f'line {row + 1}'
-    show(lines, first, mine, at, f'{NOTE}match {now + 1}/{len(hits)}{more}{RESET}  {DIM}{where}{RESET}', coloured)
+    show(lines, first, [m for line in by_line if starts[line] < last and starts[line + 1] > first for m in marks(line)],
+         now, f'{NOTE}match {now + 1}/{len(hits)}{more}{RESET}  {DIM}{where}{RESET}', coloured)
 
 
 def preview_file(pk, path):
@@ -656,7 +772,9 @@ def preview_file(pk, path):
             if n >= first:
                 lines.append(line.rstrip(b'\r\n').decode(errors='surrogateescape'))
     more = '+' if len(hits) >= MAX_PREVIEW_HITS else ''
-    show(lines, first, hits, now,
+    marks = [(n, line, *spread(lines, range(len(lines) + 1), line - first, [span])[0][0][1:])
+             for n, (line, *span) in enumerate(hits) if first <= line < first + len(lines)]
+    show(lines, first, marks, now,
          f'{NOTE}match {now + 1}/{len(hits)}{more}{RESET}  {DIM}{clean(short(path))}:{row + 1}{RESET}')
 
 
@@ -758,13 +876,14 @@ def landing(pk, pid):
     cap, hits = pk.pane_hits(pid)
     if not hits:
         return {}
-    suffix, row, start, end = hits[pk.position(pid) % len(hits)]
+    suffix, line, start, end = hits[pk.position(pid) % len(hits)]
     if suffix == 'a':
         return {}        # not on display: a full-screen application covers it
-    with open(f'{cap}/{pid}.n', 'rb') as f:
-        line = next(l for n, l in enumerate(f) if n == row).rstrip(b'\n')
-    return dict(row=row, before=line[:start].decode(errors='replace'),
-                text=line[start:end].decode(errors='replace'))
+    rows, starts = pane_rows(pk, cap, pid, suffix, line)
+    pieces = spread(rows, starts, line, [(start, end)])[0]
+    row, start, _ = pieces[0]
+    return dict(row=row, before=rows[row][:start], text=''.join(rows[r][s:e] for r, s, e in pieces),
+                end=[pieces[-1][0], sum(cells(c) for c in rows[pieces[-1][0]][:pieces[-1][2]])])
 
 
 def cb_create(pk):
@@ -1178,10 +1297,10 @@ def act(tm, client, decision, notice):
     if not tm.ok('switch-client', '-c', client, '-Z', '-t', target):
         return notice('that pane is gone')
     if 'row' in decision:
-        land(tm, target.rsplit('.', 1)[1], decision['row'], decision['before'], decision['text'])
+        land(tm, target.rsplit('.', 1)[1], decision['row'], decision['before'], decision['text'], decision['end'])
 
 
-def land(tm, pid, row, before, text):
+def land(tm, pid, row, before, text, end):
     """Open copy mode with the match under the cursor; n and N then find the same text again."""
     def send(*args):
         return ['send-keys', '-t', pid, '-X', *args]
@@ -1200,9 +1319,7 @@ def land(tm, pid, row, before, text):
         # vi keys leave the cursor on the first character of a match, emacs keys after the last.
         x, y, top = tm('display-message', '-p', '-t', pid,
                        '#{copy_cursor_x} #{copy_cursor_y} #{scroll_position}').split()
-        start = sum(cells(c) for c in before)
-        ends = {start, start + sum(cells(c) for c in text)}
-        return int(x) in ends and history - int(top) + int(y) == row
+        return (history - int(top) + int(y), int(x)) in ((row, sum(cells(c) for c in before)), tuple(end))
 
     try:
         tm('copy-mode', '-q', '-t', pid)

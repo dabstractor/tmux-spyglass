@@ -722,6 +722,64 @@ class Searching(Case):
         self.search('farneedle')
         self.see_preview('farneedle')
 
+    def wrapped(self, width):
+        """serve, `width` wide: 'split needle' crosses a wrap on the second of three hits."""
+        self.tm('resize-window', '-t', 'web:0', '-x', str(width), '-y', '49')
+        self.fill('web:0', 'one split needle\n' + 'plain\n' * 100 +
+                  'x' * (width - 9) + '\033[32mgo split needle on\033[0m   \n' + 'plain\n' * 100 + 'last split needle\n')
+
+    def current_hit(self):
+        """What is drawn as the current match, one string for each row."""
+        return re.findall(r'41m([^\x1b]*)', self.lab.screen(colour=True))
+
+    def test_match_across_a_wrap(self):
+        # The pane is wider than the preview: the hit is drawn in one piece.
+        self.tm('set', '-g', 'mode-keys', 'vi')
+        self.wrapped(180)
+        self.search('split needle')
+        self.wait_rows('web', '0 serve cat 3')
+        self.see_preview('match 1/3')
+        self.keys('M-n')
+        self.see_preview('match 2/3')
+        self.see_preview('xxgo split needle on')
+        self.assertEqual(self.current_hit(), ['split needle'])
+        self.assertRegex(self.lab.screen(colour=True), r'32m(?:\x1b\[[\d;]*m)*go ')     # its colour stays
+        self.keys('M-n')
+        self.see_preview('match 3/3')
+        self.see_preview('last split needle')
+        self.assertEqual(self.current_hit(), ['split needle'])
+        self.keys('M-p')
+        self.see_preview('match 2/3')
+        self.keys('Enter')
+        self.closed()
+        get = lambda f: self.tm('display', '-p', '-t', 'web:', f)
+        self.lab.until(lambda: get('#{copy_cursor_x}') == '174', 'cursor on the match')
+        self.assertTrue(get('#{copy_cursor_word}').startswith('split'))
+        self.assertEqual(get('#{search_present}'), '1')
+
+    def test_match_across_a_wrap_in_a_narrow_pane(self):
+        # Rows fit the preview: they stay as the pane shows them, both parts marked.
+        self.wrapped(60)
+        self.search('split needle')
+        self.wait_rows('web', '0 serve cat 3')
+        self.keys('M-n')
+        self.see_preview('match 2/3')
+        self.see_preview('xxgo split')
+        self.assertEqual([h.strip() for h in self.current_hit()], ['split', 'needle'])
+        self.keys('C-u')
+        self.type('xgo split needle on$')            # blanks after it do not count
+        self.see_preview('match 1/1')
+
+    def test_wrapped_match_survives_a_changed_pane(self):
+        self.wrapped(180)
+        self.search('go split needle')
+        self.see_preview('match 1/1')
+        self.tm('respawn-pane', '-k', '-t', 'web:0', 'cat')
+        self.keys('M-n')
+        time.sleep(.5)
+        self.see_preview('xxgo split needle on')
+        self.assertEqual(self.current_hit(), ['go split needle'])
+
     def test_saved_screen_behind_an_application(self):
         self.tm('respawn-pane', '-k', '-t', 'web:0', "printf 'shell needle\\n\\033[?1049happ\\n'; cat")
         self.lab.until(lambda: self.tm('display', '-p', '-t', 'web:', '#{alternate_on}') == '1', 'alternate screen')

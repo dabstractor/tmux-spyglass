@@ -106,7 +106,7 @@ To close with Alt+Backspace only: `set -g @spyglass-close-keys alt-bspace`.
 
 ## Deep search
 
-The number after a pane or file is its count of matches. Enter on a pane opens copy mode with the current match under the cursor; `n` and `N` go on from there to the same text.
+Lines that a pane wrapped are searched as one line, so a match may cross a wrap; if the preview is too narrow for such a match, it draws those rows as one. The number after a pane or file is its count of matches. Enter on a pane opens copy mode with the current match under the cursor; `n` and `N` go on from there to the same text.
 
 **Files** searches the directories the panes are in. `$HOME`, everything above it and `/` are skipped, which the header says, and directories inside another one are searched once. A file is listed under the pane whose directory holds it; Enter jumps to that pane. `.git` is always skipped.
 
@@ -125,7 +125,7 @@ It also works inside nested `if-shell` branches.
 
 ## Limits
 
-- Pane text is captured when a deep search starts and again once it is 15 seconds old. Matches that a line wrap splits are not found.
+- Pane text is captured when a deep search starts and again once it is 15 seconds old.
 - Stepping covers the first 5000 matches of a pane or file.
 - Closing a pane in another session can change what `switch-client -l` returns to if there was no previous session, or if that session is on another client, waiting for its undo or showing an alert.
 - When a close tool ends a whole session it moves the client to another one itself. Hooks see that move and the way back.
