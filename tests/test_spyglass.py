@@ -341,6 +341,87 @@ class Closing(Case):
         self.assertFalse(log.exists())
 
 
+class ClosingUnseen(Case):
+    """Going to the pane to close it must not look like a visit to the user's hooks."""
+    def setup_panes(self):
+        super().setup_panes()
+        self.tm('new-session', '-d', '-s', 'old')
+        self.log = self.lab.dir / 'visits'
+        self.log.write_text('')
+        # Splits a session with one pane when a client comes to it, as some configurations do.
+        script = self.lab.dir / 'visit'
+        script.write_text(f"""#!/bin/sh
+echo "$1" >> '{self.log}'
+[ "$2" != 1 ] || tmux -N -S '{self.lab.inner}' split-window -t "$1:"
+""")
+        script.chmod(0o755)
+        closer = self.lab.dir / 'closer'
+        # Slow enough for the hook to come first; a lone pane closes its session, as the real tools do it.
+        closer.write_text(CLOSER.replace('echo "$pane', 'sleep .4\necho "$pane', 1).replace('t has-session', """\
+if [ "$(t display-message -p -t "$pane" '#{session_windows}#{window_panes}')" = 11 ]; then
+    t set -t "$pane" @soft-close-pending 1
+    t switch-client -c "$client" -t main
+    exit
+fi
+t has-session""", 1))
+        closer.chmod(0o755)
+        self.tm('set', '-g', '@spyglass-close-command', f'{closer} {{socket}} {{pane}} {{client}}')
+        self.tm('switch-client', '-c', self.lab.client, '-t', 'old')
+        self.tm('switch-client', '-c', self.lab.client, '-t', 'main')
+        self.tm('set-hook', '-g', 'client-session-changed',
+                f"run-shell -b \"'{script}' '#{{session_name}}' '#{{window_panes}}'\"")
+        self.hooks = self.tm('show-hooks', '-g')
+
+    def last(self):
+        return self.tm('display', '-p', '-c', self.lab.client, '#{client_last_session}')
+
+    def close_row(self, query):
+        self.open()
+        self.type(query)
+        self.wait_row(query)
+        self.keys('M-BSpace')
+
+    def finish(self):
+        self.keys('Escape')
+        self.closed()
+        self.assertEqual(self.lab.focus()[0], 'main')
+        self.assertEqual(self.last(), 'old')
+        self.assertEqual(self.tm('show-hooks', '-g'), self.hooks)
+
+    def test_only_pane_of_a_session(self):
+        self.tm('split-window', '-d', '-t', 'main')     # nothing for the hook to do on the way back
+        self.close_row('serve')
+        self.see('closed: your undo')
+        self.finish()
+        self.assertEqual(self.tm('display', '-p', '-t', 'web:', '#{window_panes}'), '1')
+        self.assertNotIn('web', self.log.read_text())
+
+    def test_other_pane_and_a_refusal(self):
+        shown = self.tm('display', '-p', '-t', 'api:', '#{window_id}')
+        self.tm('select-window', '-t', 'api:edit')
+        self.close_row('logs')
+        self.see('closed: your undo')
+        self.assertNotEqual(self.tm('display', '-p', '-t', 'api:', '#{window_id}'), shown)
+        self.tm('set', '-g', '@spyglass-close-command', 'echo no; exit 1')
+        self.keys('Escape')
+        self.closed()
+        self.close_row('serve')
+        self.see('not closed: no')
+        self.finish()
+        self.assertEqual(self.log.read_text(), '')
+
+    def test_an_alert_in_the_last_session_is_not_cleared(self):
+        self.tm('set', '-g', 'monitor-bell', 'on')
+        self.tm('respawn-pane', '-k', '-t', 'old:', "printf '\\a'; exec cat")
+        bell = lambda: self.tm('display', '-p', '-t', 'old:', '#{window_bell_flag}')
+        self.lab.until(lambda: bell() == '1', 'bell')
+        self.close_row('logs')
+        self.see('closed: your undo')
+        self.keys('Escape')
+        self.closed()
+        self.assertEqual(bell(), '1')
+
+
 class ClosingExtended(Closing):
     """The same with extended-keys on, where tmux would drop Ctrl+Backspace for fzf."""
     extended = 'on'

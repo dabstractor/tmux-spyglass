@@ -812,13 +812,15 @@ def close(pk, target):
     # to that client. So look at the pane, close it, and look back. The popup
     # belongs to the client and stays up.
     focus = bool(plugin) or pk.conf['close-focus'] != 'off'
-    here = tm('display-message', '-p', '-c', client, '#{session_id}:#{window_id}.#{pane_id}')
+    here = of_client(tm, client, '#{session_id}:#{window_id}.#{pane_id}')
     window = tm('display-message', '-p', '-t', sid + ':', '#{window_id}')
     pane = tm('display-message', '-p', '-t', f'{sid}:{wid}', '#{pane_id}')
     started = len(messages(tm, client))
-    if focus and here != target:
-        tm('switch-client', '-c', client, '-Z', '-t', target)
+    last = last_session(tm, client) if focus else ''
+    look = ['switch-client', '-c', client, '-Z', '-t', target]
     try:
+        if focus and here != target and not quietly(tm, client, [look], target):
+            tm(*look)
         if custom:
             command = fill(custom, dict(socket=pk.conf['socket'], client=client, pane=pid,
                                         window=wid, session=sid))
@@ -832,16 +834,78 @@ def close(pk, target):
         targets = {f"{p['sid']}:{p['wid']}.{p['pid']}" for p in left}
         if focus and here != target:
             # The other session keeps the window and pane it was showing.
+            back = []
             if pane != pid and f'{sid}:{wid}.{pane}' in targets:
-                tm.ok('select-pane', '-Z', '-t', pane)
+                back.append(['select-pane', '-Z', '-t', pane])
             if any(p['sid'] == sid and p['wid'] == window for p in left):
-                tm.ok('select-window', '-t', f'{sid}:{window}')
+                back.append(['select-window', '-t', f'{sid}:{window}'])
             if here in targets:
-                tm.ok('switch-client', '-c', client, '-Z', '-t', here)
+                # Passing through the previous session leaves switch-client -l as it was.
+                if last and last not in (sid, here.split(':')[0]):
+                    back.append(['switch-client', '-c', client, '-t', last + ':'])
+                home = ['switch-client', '-c', client, '-Z', '-t', here]
+                # If the tool itself moved the client, hooks saw that move, so they must see it return.
+                moved = of_client(tm, client, '#{session_id}') != sid
+                if moved:
+                    if back:
+                        quietly(tm, client, back)
+                    tm.ok(*home)
+                elif not quietly(tm, client, [*back, home], here):
+                    for command in [*back, home]:
+                        tm.ok(*command)
+            else:
+                for command in back:
+                    tm.ok(*command)
     if any(p['pid'] == pid for p in left):
         reason = said.splitlines()[-1] if said else next(iter(messages(tm, client)[started:][::-1]), '')
         return 'not closed: ' + (reason or 'the close command left the pane open')
     return 'closed: your undo key brings it back'
+
+
+def of_client(tm, client, fmt):
+    """Expand a format for a client. display-message -c without -t may answer for another session."""
+    for line in tm('list-clients', '-F', '#{client_name}\t' + fmt).split('\n'):
+        name, _, value = line.partition('\t')
+        if name == client:
+            return value
+    raise TmuxError('the client is gone')
+
+
+QUIET = '@spyglass-quiet'
+
+
+def quietly(tm, client, commands, want=''):
+    """Run tmux commands without setting off the user's hooks; says whether the client got to `want`.
+
+    A passing look at a pane is not a visit: a client-session-changed hook that
+    splits or records sessions must not act on it. tmux runs no hooks for what a
+    hook does, so the commands run as the body of an event of our own. The user's
+    hooks are never touched, so there is nothing to put back if this is cut short.
+    Needs tmux 3.8 (set-hook -E)."""
+    # One command a line: a failing one does not stop the others.
+    body = '\n'.join(' '.join("'" + word.replace("'", "'\"'\"'") + "'" for word in c) for c in commands)
+    if not tm.ok('set-hook', '-g', QUIET, body, ';', 'set-hook', '-E', QUIET, ';', 'set-hook', '-gu', QUIET):
+        return False
+    for _ in range(25 if want else 0):       # it runs just after the command that asked for it
+        if of_client(tm, client, '#{session_id}:#{window_id}.#{pane_id}') == want:
+            return True
+        time.sleep(.02)
+    return not want
+
+
+def last_session(tm, client):
+    """The id of the session switch-client -l goes to, or '' if passing through it could be noticed."""
+    try:
+        name = of_client(tm, client, '#{client_last_session}')
+        if not name:
+            return ''
+        sid, *busy = tm('display-message', '-p', '-t', f'={name}:', '\t'.join((
+            '#{session_id}', '#{session_attached}', PENDING, '#{window_bell_flag}',
+            '#{window_activity_flag}', '#{window_silence_flag}'))).split('\t')
+        # Not one another client shows, one waiting for its undo, or one with an alert to clear.
+        return sid if busy == ['0', '1', '0', '0', '0'] else ''
+    except TmuxError:
+        return ''
 
 
 def messages(tm, client):
@@ -1174,7 +1238,7 @@ def create(tm, client, name, notice):
             pass
     try:
         # Hooks may split the new window at once: give it the client's width, not default-size.
-        width = tm('display-message', '-p', '-c', client, '#{client_width}')
+        width = of_client(tm, client, '#{client_width}')
         sid = tm('new-session', '-dP', '-x', width, '-F', '#{session_id}', '-s', literal,
                  '-c', cwd.replace('#', '##'))
         tm('switch-client', '-c', client, '-t', sid)

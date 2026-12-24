@@ -94,7 +94,7 @@ Spyglass never kills a pane. It uses, in this order:
 
 With neither, it says so and does nothing.
 
-Soft-close tools act on the pane their client is looking at and give the undo to that client. So spyglass switches the client to the pane behind the popup, runs the command and switches back. **Leave the popup and press your usual undo key.** Panes parked by either tool (`@soft-close-pending` or `@tmux_close_pending` set on their session) are not listed.
+Soft-close tools act on the pane their client is looking at and give the undo to that client. So spyglass switches the client to the pane behind the popup, runs the command and switches back. Your hooks do not run for its own switches (tmux 3.8 or newer). **Leave the popup and press your usual undo key.** Panes parked by either tool (`@soft-close-pending` or `@tmux_close_pending` set on their session) are not listed.
 
 If the command leaves the pane open, the header shows its reason.
 
@@ -127,7 +127,8 @@ It also works inside nested `if-shell` branches.
 
 - Pane text is captured when a deep search starts and again once it is 15 seconds old. Matches that a line wrap splits are not found.
 - Stepping covers the first 5000 matches of a pane or file.
-- Closing a pane in another session changes what `switch-client -l` returns to.
+- Closing a pane in another session can change what `switch-client -l` returns to if there was no previous session, or if that session is on another client, waiting for its undo or showing an alert.
+- When a close tool ends a whole session it moves the client to another one itself. Hooks see that move and the way back.
 - In a directory searched as part of an enclosing one, the enclosing `.gitignore` applies.
 
 ## Tests
